@@ -7,7 +7,7 @@ This file is the **canonical workflow specification** for all AI coding agents w
 ## Current Baseline Notice
 
 - **Status:** Production `v1.0.0` deployed `2026-12-31`; **development is currently frozen**.
-- **Git state:** No `.git` repository is initialized yet (`.gitignore` is prepared). Do NOT initialize Git, add remotes, commit, or push unless explicitly requested.
+- **Git state:** Initialized on branch `main`, tracking private remote `origin` (`https://github.com/the-farazz/FramePickAI.git`, initial commit `e5c5e02`). Do NOT commit or push without explicit approval.
 - **Deferred item:** Real-world `NWV_2270.MOV` Auto Detect benchmark is intentionally deferred while the external drive is offline.
 
 ---

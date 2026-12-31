@@ -7,8 +7,7 @@ Guiding principles: **keep the app simple, lightweight, offline-first, and photo
 ## 1. Current Priorities
 
 - **Development Freeze & Stability**: Production `v1.0.0` is deployed with all 4 audit defects fixed and all 5 regression suites passing (`0` warnings).
-- **Documentation Handover**: Maintain accurate repository docs (`README.md`, `AGENTS.md`, `docs/*`) as the authoritative reference.
-- **Optional Git Repository Setup** *(awaiting user decision)*: Initialize a private Git repository using the prepared `.gitignore` to version-control code and docs safely without committing databases, backups, media, venvs, or model weights.
+- **Documentation Handover**: Maintain accurate repository docs (`README.md`, `AGENTS.md`, `docs/*`) as the authoritative reference alongside the private GitHub repository (`main`).
 
 ## 2. Next Phase (Only After Explicit Approval)
 

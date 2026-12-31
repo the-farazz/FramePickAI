@@ -7,10 +7,10 @@
 `1.0.0` (`framepick/__init__.py`)
 
 ## Current Git Branch
-None — **no Git repository (`.git`) is initialized yet**. A GitHub-ready `.gitignore` is in place at the repository root.
+`main` (tracking `origin/main` → private repo `https://github.com/the-farazz/FramePickAI.git`)
 
 ## Last Verified Implementation Commit
-N/A (not yet committed to Git). Latest verified production deployment completed **`2026-12-31`**.
+`e5c5e02` (`Initial commit: FramePick AI v1.0.0 with tests and full documentation`, `2026-12-31`).
 
 ## Current Development Phase
 **Frozen — Post-Audit Stabilization & Documentation Complete.**
@@ -54,21 +54,20 @@ Allowed statuses: `Planned` | `In Progress` | `Implemented` | `Tested` | `Staged
 | AI Enhancer Thread-Safety Fix | Verified | Captured `out_dir` on main thread before `_probe` + `_is_destroyed` guards; 5× instant close passed with `0` exceptions; deployed `2026-12-31` |
 | 3-Theme Studio UI (`Obsidian Studio`, `Carbon Neutral`, `Midnight Gold`) | Verified | Cohesive styling, dark titlebars, live switching across windows |
 | Real-World `NWV_2270.MOV` Auto Detect Benchmark | Deferred | Intentionally deferred while external source drive is disconnected |
-| Repository Documentation & GitHub Readiness | Implemented | Root `README.md`, `AGENTS.md`, `.gitignore`, `.agents/rules/`, and full `docs/` suite created `2026-12-31` |
+| Repository Documentation & GitHub Setup | Deployed | Initialized `main` branch and pushed clean `66`-file baseline (`e5c5e02`) to private GitHub repo |
 | Further UI/UX Redesign | Planned | Frozen pending explicit user approval |
 
 ---
 
 ## Latest Completed Task
-- **Complete Repository Documentation & Knowledge Transfer System (`2026-12-31`):** Verified the deployed production codebase read-only, created `.gitignore`, updated `README.md`, created `AGENTS.md` + `.agents/rules/framepick-workflow.md`, and authored all core docs plus the 50-chapter `docs/DEVELOPER_GUIDE.md` system. Zero application code or database changes.
+- **Initial Private GitHub Push (`2026-12-31`):** Sanitized hardcoded client path lines in `tests/test_smart_auto_upgrade.py` (`FRAMEPICK_REAL_FOOTAGE_DIR`), initialized Git on `main` (repo-local profile `the-farazz`), verified zero ignored/private files staged, and pushed commit `e5c5e02` (`66` files) to `https://github.com/the-farazz/FramePickAI.git`.
 
 ## Work in Progress
 - None (development is frozen).
 
 ## Pending Tasks
-1. *(Optional, user decision)* Initialize a private Git repository and push clean code/documentation (`.gitignore` already excludes DB, backups, media, venvs, and models).
-2. *(Deferred)* Run the read-only real-world Auto Detect benchmark on `NWV_2270.MOV` when the external drive is reconnected.
-3. *(Optional, future)* Remove unused `scipy` entry from `requirements.txt` after explicit approval.
+1. *(Deferred)* Run the read-only real-world Auto Detect benchmark on `NWV_2270.MOV` when the external drive is reconnected.
+2. *(Optional, future)* Remove unused `scipy` entry from `requirements.txt` after explicit approval.
 
 ## Known Bugs
 - **None active.** All four defects discovered in the `2026-12-31` production audit are **resolved, deployed, and verified** (see `docs/CHANGELOG.md` and `docs/TROUBLESHOOTING.md`).
@@ -112,8 +111,8 @@ See [DECISIONS.md](DECISIONS.md) (ADR-001 through ADR-012). Key non-negotiables:
 Keep development frozen until the photographer requests either: (a) running the deferred `NWV_2270.MOV` benchmark once the external drive is connected, (b) initializing a private Git repo for backup, or (c) starting an approved UI/UX redesign phase.
 
 ## Last Session Handover
-- Production deployment verified `2026-12-31`; idle app launched and cleanly closed (`exit 0`).
-- Complete documentation system added `2026-12-31` without touching any code, DB, or media files.
+- Production `v1.0.0` deployed and verified `2026-12-31` (5/5 suites, `0` warnings).
+- Complete documentation system and clean baseline pushed to private GitHub repo (`main`, commit `e5c5e02`).
 
 ## Instructions for the Next Developer
 1. Start with `AGENTS.md` and `README.md`.

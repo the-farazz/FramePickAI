@@ -1,7 +1,7 @@
 # Changelog — FramePick AI by 6A Solutions
 
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-Because no Git repository is initialized yet, entries reference verified deployment dates and internal project milestones rather than commit hashes.
+Repository initialized on `main` (`https://github.com/the-farazz/FramePickAI.git`, initial commit `e5c5e02`, `2026-12-31`). Earlier milestones reference verified deployment dates.
 
 ---
 
@@ -9,6 +9,10 @@ Because no Git repository is initialized yet, entries reference verified deploym
 
 ### Added
 - Complete repository documentation & knowledge-transfer system (`AGENTS.md`, `.agents/rules/framepick-workflow.md`, `.gitignore`, `docs/DEVELOPER_GUIDE.md` + 7-volume 50-chapter guide, `TECH_STACK.md`, `ARCHITECTURE.md`, `PROJECT_STATUS.md`, `CHANGELOG.md`, `ROADMAP.md`, `DECISIONS.md`, `TESTING.md`, `TROUBLESHOOTING.md`).
+- Initialized Git repository on `main` and pushed clean `66`-file baseline (`e5c5e02`) to private GitHub remote (`origin`).
+
+### Changed
+- Sanitized optional real-footage path lines in `tests/test_smart_auto_upgrade.py` to read from `FRAMEPICK_REAL_FOOTAGE_DIR` so no private client paths enter Git history.
 
 ### Deferred
 - Real-world read-only Auto Detect benchmark on `NWV_2270.MOV` (external source drive intentionally disconnected).

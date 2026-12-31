@@ -88,7 +88,7 @@ Read these 16 files in order (skipping giant helper details on your first pass):
 - Sequential processing (1 video / 1 photo at a time) favors low RAM over max parallel throughput.
 - Real-ESRGAN `x4plus` 80% portrait takes ~`34s` per `2160×3240` image on AMD Radeon Pro 560X DirectML.
 - Real-world `NWV_2270.MOV` Auto Detect benchmark is intentionally deferred while external drive `G:` is offline.
-- No Git repository initialized yet (`.gitignore` is prepared and ready).
+- Private Git repository initialized on `main` (`https://github.com/the-farazz/FramePickAI.git`); earlier pre-push history is summarized in `docs/CHANGELOG.md`.
 
 ---
 
