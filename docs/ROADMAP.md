@@ -9,9 +9,10 @@ Guiding principles: **keep the app simple, lightweight, offline-first, and photo
 - **Development Freeze & Stability**: Production `v1.0.0` (commit `bbac287`) is deployed with the Obsidian Studio single-window UI redesign, all 4 prior audit defects fixed, and all **6 regression suites** passing (`0` warnings).
 - **Documentation Handover**: Maintain accurate repository docs (`README.md`, `AGENTS.md`, `docs/*`) as the authoritative reference alongside the **public** GitHub repository (`main`).
 
-## 2. Completed Recent Milestone
+## 2. Completed Recent Milestones
 
-- **Obsidian Studio Single-Window UI Redesign (`2026-12-31`, Commit `bbac287`)**: All 6 approved screens, custom Canvas widgets, pure-local Pillow icons, lazy thumbnail loading, slim auto-hiding dark scrollbars, `StudioSlider`, and throttled live preview are deployed and verified.
+- **PySide6 (Qt 6) Obsidian Studio Migration (`2026-12-31`)**: All 6 screens, parity dialogs, `DriveWaitController` wiring, real `PhotoEnhancerEngine` UI integration (`RealESRGAN_x4plus` 80% → `2160×3240` + auto saved preview), `run.bat` default (`app_qt.py`), `run_legacy.bat` Tkinter fallback (`app.py`), and `PySide6==6.12.1` in `.venv` deployed and verified.
+- **Obsidian Studio Single-Window UI Redesign (`2026-12-31`, Commit `bbac287`)**: Preserved Tkinter single-window shell, custom Canvas widgets, pure-local Pillow icons, lazy thumbnail loading, slim auto-hiding dark scrollbars, `StudioSlider`, and throttled live preview.
 
 ## 3. Future Considerations (Unapproved / Needs Evaluation)
 

@@ -73,5 +73,7 @@ if %errorlevel% neq 0 (
 )
 
 echo.
-echo [SUCCESS] FramePick AI setup complete! Run run.bat to launch.
+echo [SUCCESS] FramePick AI setup complete!
+echo Run run.bat to launch the PySide6 Obsidian Studio app.
+echo ^(Legacy Tkinter fallback remains available via run_legacy.bat.^)
 pause

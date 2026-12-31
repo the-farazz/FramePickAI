@@ -4,7 +4,7 @@
 
 **FramePick AI** is a 100% local, offline Windows desktop application and CLI utility that analyzes video footage, identifies the sharpest, open-eyed, camera-facing, distinct photographic moments, exports high-resolution landscape and smart 2:3 portrait photographs, and optionally enhances photographer-selected stills with Real-ESRGAN.
 
-> **Product Version:** `1.0.0` • **Status:** Production Deployed (`2026-12-31`, commit `bbac287`), Development Frozen • **All 6 Production Regression Suites Passing (0 Warnings)**
+> **Product Version:** `1.0.0` • **Status:** Production Deployed (`2026-12-31`, **PySide6 / Qt 6 Obsidian Studio default via `run.bat`**; legacy Tkinter fallback via `run_legacy.bat`) • **4 / 4 PySide6 Suites + Core Backend Verification Passing**
 
 ---
 

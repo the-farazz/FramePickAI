@@ -1,6 +1,9 @@
 # System Architecture — FramePick AI
 
-Verified against the deployed production codebase (`v1.0.0`, commit `bbac287`, `2026-12-31`).
+Verified against the deployed production codebase (`v1.1.0-qt`, `2026-12-31`).
+
+- **Default desktop UI (`run.bat` → `app_qt.py`):** **PySide6 (Qt 6)** Obsidian Studio shell (`framepick/ui_qt/`) running inside `.venv`, using `QStackedWidget` across all 6 screens, `QPainter` custom controls, crisp inline SVG icons, and Qt Signals/Slots (`backend_bridge.py`).
+- **Legacy fallback UI (`run_legacy.bat` → `app.py`):** Preserved **Tkinter / ttk** shell (`framepick/gui/`).
 
 ---
 

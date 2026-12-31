@@ -4,7 +4,20 @@ All tests run strictly offline using **isolated temporary directories, temporary
 
 ---
 
-## 1. Test Suites & Benchmarks (`tests/`)
+## 1b. PySide6 (Qt 6) Test Suites (`tests_qt/`)
+
+Executed directly in production `.venv` (`PySide6==6.12.1`, zero `PYTHONPATH` overrides, isolated temp dirs & DB copy):
+
+| File | Result (`2026-12-31`) | Scope |
+|---|---|---|
+| `tests_qt/test_phase1_extractor.py` | **5 / 5 PASS** (`2.83s`) | Screen 01 defaults matching `config.py`, progress states `25/50/75/100%`, drawers, themes, `1366×768` non-clipping & geometry |
+| `tests_qt/test_phase2_enhancer.py` | **5 / 5 PASS** (`3.27s`) | Screen 02 installed defaults (`Natural 35% provenance ON`), bridal preset (`x4plus 80% OFF`), zero duplicate inference, LRU cache bound, sync zoom/pan, `1366×768` |
+| `tests_qt/test_phase3_full_app.py` | **4 / 4 PASS** (`13.34s`) | All 6 screens, populated DB copy, 3 themes, dialogs, real isolated video extraction (`1280×720` / `2160×3240`), real DirectML `x4plus` worker (`7.19s`) |
+| `tests_qt/test_phase4_prod_verification.py` | **2 / 2 PASS** (`7.70s`, `-W error::ResourceWarning`) | Full `PhotoEnhancerEngine` through PySide6 `EnhancerScreen` (`x4plus` 80% → `2160×3240`, `Saved output`, `inf_calls=1`) + `DriveWaitController` `retry`/`skip`/`change_source`/`reconnect`/`cancel` |
+
+---
+
+## 2. Test Suites & Benchmarks (`tests/`)
 
 | File | Type | Purpose | Latest Production Result (`2026-12-31`) |
 |---|---|---|---|

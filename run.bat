@@ -13,9 +13,10 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
-".venv\Scripts\python.exe" "%~dp0app.py" %*
+".venv\Scripts\python.exe" "%~dp0app_qt.py" %*
 if %errorlevel% neq 0 (
     echo.
     echo [ERROR] FramePick AI exited with error code %errorlevel%.
+    echo Tip: You can launch the legacy Tkinter interface with run_legacy.bat
     pause
 )

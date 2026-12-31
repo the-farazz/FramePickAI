@@ -6,9 +6,9 @@ This file is the **canonical workflow specification** for all AI coding agents w
 
 ## Current Baseline Notice
 
-- **Status:** Production `v1.0.0` deployed `2026-12-31` (Obsidian Studio single-window UI redesign active); **development is currently frozen**.
-- **Git state:** Branch `main`, tracking **public** remote `origin` (`https://github.com/the-farazz/FramePickAI.git`, initial commit `e5c5e02`, latest UI implementation commit `bbac287`). Do NOT commit or push without explicit approval.
-- **Verification:** All **6 production regression suites** passing with **0 warnings** (`-W error::ResourceWarning`). Latest pre-UI backup: `.cache/backup_before_obsidian_ui_20261231_175249`.
+- **Status:** Production `v1.1.0-qt` deployed `2026-12-31` (**PySide6 / Qt 6 Obsidian Studio default via `run.bat` → `app_qt.py`**; legacy Tkinter preserved via `run_legacy.bat` → `app.py`).
+- **Git state:** Branch `main`, tracking **public** remote `origin` (`https://github.com/the-farazz/FramePickAI.git`). Do NOT commit or push without explicit approval.
+- **Verification:** **4 / 4 PySide6 suites** (`16` tests total, incl. real `PhotoEnhancerEngine` UI `x4plus` 80% + `DriveWaitController` recovery + isolated real video extraction) passing directly in `.venv` (`PySide6==6.12.1`), plus backend regression suites. Latest backup: `.cache/backup_before_pyside6_20261231_233952`.
 - **Deferred item:** Real-world `NWV_2270.MOV` Auto Detect benchmark is intentionally deferred while the external drive is offline.
 
 ---

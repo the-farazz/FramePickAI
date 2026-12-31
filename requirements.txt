@@ -1,6 +1,7 @@
-# FramePick AI - Local Offline Video Frame Extraction Dependencies
+# FramePick AI - Local Offline Video Frame Extraction & Desktop UI Dependencies
 # Note: mediapipe pulls opencv-contrib-python automatically.
 # Do NOT also install opencv-python to avoid cv2 namespace conflicts.
+PySide6>=6.10.0
 mediapipe>=0.10.14
 opencv-contrib-python>=4.9.0
 av>=12.0.0

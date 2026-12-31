@@ -10,10 +10,10 @@
 `main` (tracking `origin/main` → **public** repo `https://github.com/the-farazz/FramePickAI.git`)
 
 ## Last Verified Implementation Commit
-`bbac287` (`feat(ui): implement Obsidian Studio single-window desktop redesign`, `2026-12-31`).
+*(PySide6 / Qt 6 Obsidian Studio production deployment `2026-12-31` — pending commit in current task; prior Tkinter UI commit `bbac287` preserved via `run_legacy.bat`.)*
 
 ## Current Development Phase
-**Frozen — Obsidian Studio Single-Window UI Deployed & Verified.**
+**Production Deployed — PySide6 (Qt 6) Obsidian Studio Default (`run.bat`), Legacy Tkinter Fallback (`run_legacy.bat`).**
 
 ---
 
@@ -53,7 +53,8 @@ Allowed statuses: `Planned` | `In Progress` | `Implemented` | `Tested` | `Staged
 | ROI & Weights Dialog Theme Consistency Fix | Verified | Dynamic `get_theme_palette()` + `enable_dark_titlebar()`; deployed `2026-12-31` |
 | AI Enhancer Thread-Safety Fix | Verified | Captured `out_dir` on main thread before `_probe` + `_is_destroyed` guards; 5× instant close passed with `0` exceptions; deployed `2026-12-31` |
 | 3-Theme Studio UI (`Obsidian Studio`, `Carbon Neutral`, `Midnight Gold`) | Verified | Cohesive styling, dark titlebars, live switching across single-window shell & dialogs |
-| Obsidian Studio Single-Window UI Redesign (6 Screens) | Verified | Commit `bbac287` deployed `2026-12-31`: `Extractor`, `AI Photo Enhancer`, `Video Tracker`, `Processing History`, `Review Gallery`, `Active Processing`, custom Canvas widgets (`widgets.py`), pure-local icons (`icons.py`), `LazyThumbLoader`, `StudioSlider`, slim dark scrollbars, and throttled live preview (`≤ 2 Hz`, `640px`) |
+| PySide6 (Qt 6) Obsidian Studio Migration (All 6 Screens) | Verified | Default via `run.bat` (`app_qt.py`, `framepick/ui_qt/`, `PySide6==6.12.1` in `.venv`); legacy Tkinter preserved via `run_legacy.bat` (`app.py`). Real `PhotoEnhancerEngine` (`x4plus` 80%, `2160×3240` + auto saved preview, `inf_calls=1`), real extraction (`1280×720` / `2160×3240`), and DriveWaitController recovery verified `2026-12-31` |
+| Backup Before PySide6 Deployment | Verified | `E:\Me\norai\.cache\backup_before_pyside6_20261231_233952` (code, tests, DB `888,832` bytes, `ui_prefs.json`, `pip_freeze_prod_venv.txt`) |
 | Real-World `NWV_2270.MOV` Auto Detect Benchmark | Deferred | Intentionally deferred while external source drive is disconnected |
 | Repository Documentation & GitHub Setup | Deployed | Branch `main` pushed to **public** GitHub repo (`https://github.com/the-farazz/FramePickAI.git`) |
 

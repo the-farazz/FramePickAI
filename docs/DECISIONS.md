@@ -4,6 +4,13 @@ Each record distinguishes **explicit historical/product directives** from **infe
 
 ---
 
+### ADR-014 — Migrate Default Presentation Layer to PySide6 (Qt 6) with Tkinter Fallback
+- **Context:** Tkinter rendered crisp rectangular borders and native Windows dropdowns/spinners that could not cleanly reproduce anti-aliased rounded charcoal gradients, luminous blue active indicators, and high-DPI SVG icons of the approved Obsidian Studio design kit.
+- **Decision:** Build the complete 6-screen presentation layer in **PySide6 (`>=6.10.0`, pinned `6.12.1` in `.venv`)** under `framepick/ui_qt/` launched by `run.bat` → `app_qt.py`, while retaining `run_legacy.bat` → `app.py` (Tkinter) as an instant fallback. All backend CV, AI, export, SQLite, and reliability modules remain unchanged.
+- **Status:** Accepted & Deployed (`2026-12-31`).
+
+---
+
 ### ADR-001 — Python as Primary Language
 - **Context:** Rapid development of a local computer vision utility integrating FFmpeg, OpenCV, MediaPipe, PIL, SQLite, and ONNX Runtime on Windows.
 - **Decision:** Build the entire application in Python (`3.11+` declared; `3.13.6` deployed).

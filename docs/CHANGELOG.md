@@ -5,6 +5,33 @@ Repository initialized on `main` (`https://github.com/the-farazz/FramePickAI.git
 
 ---
 
+## [1.1.0-qt] — PySide6 (Qt 6) Obsidian Studio Production Migration (2026-12-31)
+
+### Added
+- **Complete 6-screen PySide6 (Qt 6) desktop UI (`framepick/ui_qt/`, `app_qt.py`)**:
+  - Screen 01 (`ExtractorScreen`): `01-Extractor.png` layout, all 8 modes, `Advanced settings` (`Manual ROI`, `Custom Weights`, `Custom W×H`, `Subtle sharpening`, `Alternative frames`), `Review gallery` & `Contact sheet` links, real `build_extraction_config()`, `1366×768` clipping fixes & scrollbar gutter reservation.
+  - Screen 02 (`EnhancerScreen`): `Before / After` side-by-side comparison, `Fit`/`100%` synchronized zoom & pan, thumbnail filmstrip with completion/error badges, all 4 modes, preserved defaults (`Natural Enhancement`, `Real-ESRGAN x2plus`, `35%`, CSV provenance `ON`), preferred bridal preset (`Full-Length Portrait Enhancement`, `Real-ESRGAN x4plus`, `80%`, provenance `OFF`), **Pause / Resume / Cancel**, accurate orientation metadata, bounded LRU `PreviewPairCache`, zero duplicate AI inference.
+  - Screen 03 (`VideoTrackerScreen`): `VideoTrackerEngine` integration, `DonutProgressRing`, KPI strip, expandable `Details`, search/filter/sort/pagination, checkboxes & row menus, CSV export, `Resume interrupted`, `Retry failed only`, `Process remaining (N)`.
+  - Screen 04 (`HistoryScreen`): `ProcessingHistoryStore` integration (`list_batch_records`), `Video History | Batch History` tabs, inline `Batch details`, `SplitExportBar`, honest `With errors` badge even on legacy rows with `failed_videos > 0`, CSV exports, batch-to-video drilldown.
+  - Screen 05 (`ReviewGalleryScreen`): Nested under Extractor; independent checkable list, `±1`/`±5` frame stepping, `100% Face Zoom` (multi-face switcher), `Compare`, interactive `Manual Crop` (JPEG Q100 `4:4:4`), `Export selected (N)`.
+  - Screen 06 (`ActiveProcessingScreen`): Nested under Extractor; live throttled preview (auto-rescaled on resize), queue icons, Best/L-P counters, Drive Disconnection recovery banner (`Retry` / `Change Source` / `Skip Video` / `Cancel` wired to `DriveWaitController`), `Batch progress` + KPI strip, `Cancel` / `Pause` / `Resume`.
+  - Parity dialogs (`framepick/ui_qt/dialogs.py`): `ROISelectorDialog`, `WeightsDialog`, `SingleDuplicateDialog`, `BulkDuplicateSummaryDialog`, `IncompleteBatchRecoveryDialog`.
+- **Clean launch & dependency packaging**: Installed `PySide6==6.12.1` into `.venv`, added `PySide6>=6.10.0` to `requirements.txt`, switched `run.bat` to launch `app_qt.py` by default, added `run_legacy.bat` preserving Tkinter `app.py`, updated `setup.bat`.
+- **PySide6 test suites (`tests_qt/`)**: `test_phase1_extractor.py` (`5/5`), `test_phase2_enhancer.py` (`5/5`), `test_phase3_full_app.py` (`4/4` incl. real extraction & real DirectML `x4plus`), `test_phase4_prod_verification.py` (`2/2` full `PhotoEnhancerEngine` through PySide6 UI `x4plus` 80% `2160×3240` + DriveWaitController recovery).
+
+### Fixed (During Integration Verification)
+- Fixed `backend_bridge.py`: removed non-existent `DriveWaitController.reset()` call and fixed `pipeline.process_batch()` return unpacking (`results`).
+- Fixed `tracker_screen.py`: wired exact `analyze_paths()` / `analyze_from_history()` calls, added `QPainter` import, aligned `Video ↑` column header.
+- Fixed `history_screen.py`: wired exact `list_batch_records()` / `BatchRecord` properties / `export_batch_history_csv()`, added `QSizePolicy`, corrected legacy `01:43 AM` (`17/41`) batch badge to red `With errors`, elided long `Mode` strings.
+- Fixed `widgets.py`: fixed unchecked `StudioCheckBox` sizing (`22×22` when no label) and `_FilmstripCard` border brush bleed (`Qt.BrushStyle.NoBrush`).
+- Fixed `processing_screen.py`: dynamic preview rescale in `showEvent`/`resizeEvent`.
+- Fixed `main_window.py`: `res.error` falsy check (`None` vs `""`), `list_incomplete_batches(limit=1)`, lazy enhancer hardware probe on first tab visit.
+
+### Deployment Status
+- **Deployed to Production (`2026-12-31`)**; backup: `.cache/backup_before_pyside6_20261231_233952`. Zero runtime dependency on `.staging`.
+
+---
+
 ## [Unreleased]
 
 ### Added

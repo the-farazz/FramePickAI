@@ -11,7 +11,8 @@ Verified directly against the deployed production codebase and virtual environme
 | **Windows OS** | Windows 10 / 11 | Desktop host OS & native Win32 APIs | Entire app (`ctypes.windll`) | Yes |
 | **Python (`.venv`)** | `3.13.6` (installed); `3.11+` checked in `setup.bat` | Core extraction, GUI, database & reliability runtime | Root scripts, `framepick/` | Yes |
 | **Python (`.venv-enhancer`)** | `3.13.6` (installed) | Isolated AI Photo Enhancer worker runtime | `framepick/enhancer/worker.py`, `rrdbnet.py` | Optional (for AI Enhancer) |
-| **Tkinter / ttk** | Bundled with Python `3.13.6` | Native desktop GUI toolkit & themed widgets | `framepick/gui/*.py` | Yes (GUI) |
+| **PySide6 (Qt 6)** | `6.12.1` (`requirements.txt`: `>=6.10.0`) | Default desktop UI framework (`QPainter`, SVG icons, `QStackedWidget`, Qt Signals/Slots, high-DPI rendering) | `app_qt.py`, `framepick/ui_qt/*.py` | Yes (Default GUI) |
+| **Tkinter / ttk** | Bundled with Python `3.13.6` | Preserved legacy desktop GUI fallback (`run_legacy.bat`) | `app.py`, `framepick/gui/*.py` | Optional (Legacy fallback) |
 | **SQLite** | Bundled with Python `sqlite3` | Local embedded relational database | `framepick/history.py` | Yes |
 | **FFmpeg (via PyAV)** | Bundled inside `av==19.1.0` wheel | Video container demuxing & codec decoding | `framepick/video_io.py` | Yes |
 | **ONNX Runtime DirectML** | `1.24.4` (`.venv-enhancer`) | Hardware-accelerated GPU inference (AMD/Intel/NVIDIA on Windows) with CPU fallback | `framepick/enhancer/worker.py` | Optional (for AI Enhancer) |
