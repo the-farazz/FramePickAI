@@ -1,0 +1,91 @@
+# ============================================================
+# FramePick AI by 6A Solutions — Git Ignore Rules
+# Protects client media, databases, backups, environments,
+# credentials, and large pretrained model assets.
+# ============================================================
+
+# Local databases, backups, UI preferences, and pip cache
+.cache/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.bak
+*.bak_*
+*.backup
+
+# Temporary processing & isolated staging directories
+.tmp/
+.staging/
+*.tmp
+
+# Python virtual environments (recreated via setup.bat / enhancer setup)
+.venv/
+.venv-enhancer/
+venv/
+env/
+
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Exported photographs, thumbnails, contact sheets, and CSV reports
+Output/
+output/
+
+# Large pretrained AI model weights & exported ONNX graphs
+# (Re-download locally via download_models.py & framepick.enhancer.rrdbnet)
+models/
+*.task
+*.onnx
+*.pth
+*.pt
+
+# Client / sample video and photograph files (never commit private media)
+*.mov
+*.MOV
+*.mp4
+*.MP4
+*.m4v
+*.mkv
+*.avi
+*.mts
+*.m2ts
+*.jpg
+*.JPG
+*.jpeg
+*.JPEG
+*.png
+*.PNG
+*.webp
+*.tif
+*.tiff
+*.bmp
+
+# Logs & local crash dumps
+*.log
+failed_videos*.csv
+all_extracted_photos.csv
+batch_history*.csv
+
+# Secrets & local environment files
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
+secrets*.json
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
