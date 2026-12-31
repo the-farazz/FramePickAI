@@ -7,7 +7,7 @@
 ## Chapter 43 — Testing and Quality Assurance
 
 See [TESTING.md](../TESTING.md) for exact commands and fixture notes. Key rules:
-- Run all 5 core production suites with **`-W error::ResourceWarning`** so unclosed DB connections, files, or subprocess pipes fail immediately!
+- Run all 6 core production suites with **`-W error::ResourceWarning`** so unclosed DB connections, files, or subprocess pipes fail immediately!
 - Use isolated temp folders and copied DBs (never `.cache/processing_history.db`).
 - Monkey-patch `theme.save_theme_name` in GUI tests so `.cache/ui_prefs.json` is never touched.
 - Always check **actual image dimensions**, **circle aspect ratio (`1.00000`)**, **JPEG `subsampling=0` (`4:4:4`)**, **zero extra AI inference (`tiled_calls`)**, and **handle/worker leak counts**.
@@ -18,11 +18,11 @@ See [TESTING.md](../TESTING.md) for exact commands and fixture notes. Key rules:
 
 Always follow the **safe staging-first deployment gate**:
 1. Create a fresh staging copy under `.staging/<task>/` (never reuse an outdated pre-reliability folder).
-2. Implement and run all 5 regression suites inside staging.
+2. Implement and run all 6 regression suites inside staging.
 3. Confirm **zero** FramePick AI processes are running (`app.py`, `extract_cli.py`, `worker.py`). Never kill active user batches!
 4. Create and SHA-256-verify a timestamped backup under `.cache/backup_<reason>_<YYYYMMDD_HHMMSS>/` including `.cache/processing_history.db` (`PRAGMA integrity_check = ok`).
 5. Copy **only** approved files to production. **Never deploy staging-only `rrdbnet.py` fallback edits.**
-6. Verify production DB integrity read-only (`mode=ro`), rerun all 5 suites against production, launch one clean idle window, and document rollback instructions.
+6. Verify production DB integrity read-only (`mode=ro`), rerun all 6 suites against production, launch one clean idle window, and document rollback instructions.
 
 ---
 
@@ -40,6 +40,7 @@ Always follow the **safe staging-first deployment gate**:
 | Improve Real-ESRGAN modes / blending / worker | `framepick/enhancer/engine.py`, `worker.py` | Keep `stdin`/`stdout`/`stderr` closed in `finally:` |
 | Update Before/After preview or zoom | `framepick/gui/enhancer_window.py` | Preserve `_preview_request_id` stale guard & `PreviewPairCache` |
 | Adjust UI colors / themes / dark titlebar | `framepick/gui/theme.py` | Use `get_theme_palette()` dynamically in all windows/modals |
+| Modify custom widgets, slider, scrollbars, or icons | `framepick/gui/widgets.py`, `framepick/gui/icons.py` | Keep pure-local Pillow icons cached and avoid fixed `grid_propagate(False)` heights |
 | Fix history, tracking, or recovery logic | `framepick/history.py`, `video_tracker.py` | Preserve historical audit rows & additive schema migrations |
 | Fix drive disconnect / disk-space logic | `framepick/drive_monitor.py` | Verify volume serial identity on reconnect |
 | Fix active time / sleep / ETA calculations | `framepick/timing.py`, `power_manager.py` | Keep sleep subtracted from active/pause/wait buckets |
@@ -74,7 +75,7 @@ Read these 16 files in order (skipping giant helper details on your first pass):
 1. Read `AGENTS.md`, `docs/PROJECT_STATUS.md`, and `docs/DECISIONS.md` to confirm the feature aligns with approved scope (offline-first, manual selection, no generative face alteration).
 2. Work inside an isolated `.staging/<feature>/` folder with isolated temp DBs and outputs.
 3. Add or extend unit/regression tests in `tests/` covering edge cases and `-W error::ResourceWarning`.
-4. Verify zero regressions across all 5 core suites.
+4. Verify zero regressions across all 6 core suites.
 5. Deploy with backup + zero active processes gate.
 6. Update `PROJECT_STATUS.md`, `CHANGELOG.md`, and affected docs after user confirmation.
 
@@ -88,7 +89,9 @@ Read these 16 files in order (skipping giant helper details on your first pass):
 - Sequential processing (1 video / 1 photo at a time) favors low RAM over max parallel throughput.
 - Real-ESRGAN `x4plus` 80% portrait takes ~`34s` per `2160×3240` image on AMD Radeon Pro 560X DirectML.
 - Real-world `NWV_2270.MOV` Auto Detect benchmark is intentionally deferred while external drive `G:` is offline.
-- Private Git repository initialized on `main` (`https://github.com/the-farazz/FramePickAI.git`); earlier pre-push history is summarized in `docs/CHANGELOG.md`.
+- Physical `125%` DPI monitor verification has not been run (verified live at `2880×1800 @ 200% DPI` + `1366×768` geometry).
+- Inherent Tkinter styling limits (crisp 1px rectangular card/button borders, native `ttk.Combobox`/`ttk.Spinbox` dropdown/spinner styling).
+- Public Git repository on `main` (`https://github.com/the-farazz/FramePickAI.git`); earlier pre-push history is summarized in `docs/CHANGELOG.md`.
 
 ---
 
@@ -98,7 +101,7 @@ Read these 16 files in order (skipping giant helper details on your first pass):
 - [ ] Skim `docs/ARCHITECTURE.md` Mermaid diagrams and `docs/TECH_STACK.md`.
 - [ ] Confirm `.venv` and (optionally) `.venv-enhancer` exist and run `download_models.py --verify-only`.
 - [ ] Verify `.cache/processing_history.db` read-only (`PRAGMA integrity_check = ok`).
-- [ ] Run the 5 production test suites with `-W error::ResourceWarning` (see `docs/TESTING.md`).
+- [ ] Run the 6 production test suites with `-W error::ResourceWarning` (see `docs/TESTING.md`).
 - [ ] Launch `run.bat`, inspect main window, Video Tracker, History, Review Gallery, and AI Photo Enhancer (do NOT start a job on real client folders).
 - [ ] Confirm you understand the staging-first workflow and why `Output/`, `.cache/`, `models/`, and source videos are strictly protected.
 

@@ -8,12 +8,13 @@ All tests run strictly offline using **isolated temporary directories, temporary
 
 | File | Type | Purpose | Latest Production Result (`2026-12-31`) |
 |---|---|---|---|
-| `tests/test_audit_defect_fixes.py` | Regression (`unittest`) | History/Batch Details on populated DB copy, Recovery dialog, Review Gallery + Face Zoom / Compare / Manual Crop, Enhancer 5× rapid open/close thread safety, ROI & Weights 3-theme sync | **4 / 4 PASS** (`4.56s`, `0` warnings) |
+| `tests/test_obsidian_ui_redesign.py` | Regression (`unittest`) | Single-window 4-tab navigation & state retention, Review Gallery independent checkboxes/offline banner, failed Enhancer item visibility without duplicate inference, 3 live themes + responsive viewports (`1366×768`, `1586×992`, `1920×1080`), throttled preview-hook speed & memory benchmark | **5 / 5 PASS** (`23.04s`, `0` warnings) |
+| `tests/test_audit_defect_fixes.py` | Regression (`unittest`) | History/Batch Details on populated DB copy, Recovery dialog, Review Gallery + Face Zoom / Compare / Manual Crop, Enhancer 5× rapid open/close thread safety, ROI & Weights 3-theme sync | **4 / 4 PASS** (`9.47s`, `0` warnings) |
 | `tests/test_smart_auto_upgrade.py` | Integration (`script`) | Phase 14A synthetic Auto Detect (10 cases), Phase 14B multi-scene export/CSV/provenance, Phase 14C timing/Batch History/DB migration/GUI dashboard, optional Phase 14E (`G:` skipped if offline) | **PASS** (`EXIT=0`, `0` warnings; `G:` skipped) |
-| `tests/test_refinement_stability.py` | Regression (`unittest`) | Multi-FPS `24/25/30/50/60`, before/after Auto Detect benchmark (120s/3000f synthetic), exact `2160×3240` across 9 cases, single/multi auto Before/After preview, Up/Down nav, LRU cache bound & stale guard | **9 / 9 PASS** (`8.17s`, `0` warnings) |
-| `tests/test_reliability_upgrade.py` | Regression (`unittest`) | 15 tests: sleep prevention, source/output drive disconnect & reconnect, wrong-volume guard, crash recovery, Retry Failed Only, skip completed, unique remaining counts, accurate timer/ETA, `Completed With Errors`, missing/partial exports, disk space & atomic writes, DB migration, GUI smoke | **15 / 15 PASS** (`8.12s`, `0` warnings) |
-| `tests/test_realesrgan_and_distortion.py` | Live GPU/AI (`unittest`) | Extraction & legacy `2160×3238 → 2160×3240` distortion check, real DirectML `x2plus` single/multi auto-preview (`tiled_calls`, `saved_mae`), real `x4plus` Full-Length Portrait `80%`, 3-session handle/RSS/worker leak check, `.staging` path isolation | **5 / 5 PASS** (`80.10s`, `0` warnings) |
-| `tests/test_history_and_duplicates.py` | Legacy Suite | Earlier processing history & fingerprint duplicate tests *(not in the 5-suite gate; run when changing duplicate logic)* | Not rerun on `2026-12-31` |
+| `tests/test_refinement_stability.py` | Regression (`unittest`) | Multi-FPS `24/25/30/50/60`, before/after Auto Detect benchmark (120s/3000f synthetic), exact `2160×3240` across 9 cases, single/multi auto Before/After preview, Up/Down nav, LRU cache bound & stale guard | **9 / 9 PASS** (`19.99s`, `0` warnings) |
+| `tests/test_reliability_upgrade.py` | Regression (`unittest`) | 15 tests: sleep prevention, source/output drive disconnect & reconnect, wrong-volume guard, crash recovery, Retry Failed Only, skip completed, unique remaining counts, accurate timer/ETA, `Completed With Errors`, missing/partial exports, disk space & atomic writes, DB migration, GUI smoke | **15 / 15 PASS** (`10.10s`, `0` warnings) |
+| `tests/test_realesrgan_and_distortion.py` | Live GPU/AI (`unittest`) | Extraction & legacy `2160×3238 → 2160×3240` distortion check, real DirectML `x2plus` single/multi auto-preview (`tiled_calls`, `saved_mae`), real `x4plus` Full-Length Portrait `80%`, 3-session handle/RSS/worker leak check, `.staging` path isolation | **5 / 5 PASS** (`78.74s`, `0` warnings) |
+| `tests/test_history_and_duplicates.py` | Legacy Suite | Earlier processing history & fingerprint duplicate tests *(not in the 6-suite gate; run when changing duplicate logic)* | Not rerun on `2026-12-31` |
 | `tests/test_pipeline.py` | Legacy Suite | Earlier core extraction pipeline smoke & accuracy tests | Not rerun on `2026-12-31` |
 | `tests/benchmark_enhancer.py` | Benchmark | Real-ESRGAN performance/mode comparison benchmark | Manual only |
 | `tests/benchmark_x4_strengths.py` | Benchmark | Real-ESRGAN `x4plus` strength sweep comparison | Manual only |
@@ -32,6 +33,7 @@ $env:TEMP = "$prod\.tmp"
 $env:TMP = "$prod\.tmp"
 $py = "$prod\.venv\Scripts\python.exe"
 
+& $py -W error::ResourceWarning "$prod\tests\test_obsidian_ui_redesign.py"
 & $py -W error::ResourceWarning "$prod\tests\test_audit_defect_fixes.py"
 & $py -W error::ResourceWarning "$prod\tests\test_smart_auto_upgrade.py"
 & $py -W error::ResourceWarning "$prod\tests\test_refinement_stability.py"
@@ -63,7 +65,15 @@ $py = "$prod\.venv\Scripts\python.exe"
 - Spy wrapper on `_PersistentWorkerBridge.run_tiled_inference` confirms `tiled_calls=1` for single image, `tiled_calls=2` for 2 images, `cache_hits=1`, `saved_mae=0.0000`, `badge=SAVED OUTPUT`, and LRU cache bound (`~41.04 MB` for 2 preview pairs).
 
 ### Memory, Handle & Worker Leak Checks
-- `test_realesrgan_and_distortion.py` runs 3 consecutive enhancement sessions and asserts zero process handle drift (`delta_handles=+0`, `delta_rss=-1.0 MB`, `alive_workers=0`).
+- `test_realesrgan_and_distortion.py` runs 3 consecutive enhancement sessions and asserts zero process handle drift (`delta_handles=+0`, `delta_rss=-0.0 MB`, `alive_workers=0`).
+
+### Throttled Preview Hook Benchmark (`test_obsidian_ui_redesign.py`)
+- 120-frame synthetic `640×360 @ 25 FPS` fixture on production (`2026-12-31`):
+  - **Hook OFF:** `4.61s` (`30.0 FPS`), peak traced RAM `7.4 MB`
+  - **Hook ON (`≤ 2 Hz`, `640px`):** `3.44s` (`39.1 FPS`), peak traced RAM `7.6 MB`, `5` callbacks (`+0.2 MB` peak RAM, zero FPS regression).
+
+### Production Path Isolation
+- `test_realesrgan_and_distortion.py` (`test_05`) verifies zero runtime dependency on `.staging` inside deployed production.
 
 ### Production Database Integrity Check (Read-Only)
 ```powershell
@@ -77,12 +87,13 @@ $py = "$prod\.venv\Scripts\python.exe"
 1. **Always test changes in `.staging/<task>/` first** before touching production.
 2. **Never run automated extraction/enhancement against `Output/` or real wedding folders.**
 3. **Note on staging `rrdbnet.py`:** If running `test_realesrgan_and_distortion.py` inside `.staging/<task>/` without copying 255 MB of models, add the `.staging`-gated fallback only inside the staging copy and **never deploy `rrdbnet.py` to production**.
-4. **Deployment Gate:** Before deploying, confirm zero running FramePick AI processes, take a timestamped `.cache/backup_*` copy (including DB), deploy only approved files, verify DB integrity read-only, and rerun all 5 suites against production.
+4. **Deployment Gate:** Before deploying, confirm zero running FramePick AI processes, take a timestamped `.cache/backup_*` copy (including DB), deploy only approved files, verify DB integrity read-only, and rerun all 6 suites against production.
 
 ---
 
 ## 5. Known Testing Gaps
 
 - Real-world Auto Detect comparison on `NWV_2270.MOV` (deferred while external drive is offline).
+- Physical `125%` DPI monitor verification (live screenshots verified on `2880×1800 @ 200% DPI` + `1366×768` geometry).
 - Automated multi-hour physical USB unplug/replug and real Windows hibernation tests (verified via deterministic mocks/simulation instead).
 - Automated test coverage for NVIDIA CUDA execution path (not present on current AMD reference laptop).

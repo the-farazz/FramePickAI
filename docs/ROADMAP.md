@@ -6,12 +6,12 @@ Guiding principles: **keep the app simple, lightweight, offline-first, and photo
 
 ## 1. Current Priorities
 
-- **Development Freeze & Stability**: Production `v1.0.0` is deployed with all 4 audit defects fixed and all 5 regression suites passing (`0` warnings).
-- **Documentation Handover**: Maintain accurate repository docs (`README.md`, `AGENTS.md`, `docs/*`) as the authoritative reference alongside the private GitHub repository (`main`).
+- **Development Freeze & Stability**: Production `v1.0.0` (commit `bbac287`) is deployed with the Obsidian Studio single-window UI redesign, all 4 prior audit defects fixed, and all **6 regression suites** passing (`0` warnings).
+- **Documentation Handover**: Maintain accurate repository docs (`README.md`, `AGENTS.md`, `docs/*`) as the authoritative reference alongside the **public** GitHub repository (`main`).
 
-## 2. Next Phase (Only After Explicit Approval)
+## 2. Completed Recent Milestone
 
-- **UI/UX Redesign Pass**: Further visual/layout refinement of the desktop interface based on photographer feedback—while preserving all existing extraction, reliability, tracker, enhancer, and theme features.
+- **Obsidian Studio Single-Window UI Redesign (`2026-12-31`, Commit `bbac287`)**: All 6 approved screens, custom Canvas widgets, pure-local Pillow icons, lazy thumbnail loading, slim auto-hiding dark scrollbars, `StudioSlider`, and throttled live preview are deployed and verified.
 
 ## 3. Future Considerations (Unapproved / Needs Evaluation)
 
@@ -23,6 +23,7 @@ Guiding principles: **keep the app simple, lightweight, offline-first, and photo
 ## 4. Deferred Improvements
 
 - **Real-World `NWV_2270.MOV` Auto Detect Benchmark**: Run read-only before/after scene-count, classification, timestamp, and FPS verification once the external source drive is reconnected.
+- **Physical `125%` DPI Monitor Check**: Optional manual check on a `125%`-scaled display (already verified live at `2880×1800 @ 200% DPI` + `1366×768` geometry).
 - **Real-World Multi-Clip Evaluation (Phase 14A/14E)**: Optional evaluation across Solo, Couple, and Group wedding clips when external footage is available.
 
 ## 5. Explicitly Excluded Functionality

@@ -9,13 +9,39 @@ Repository initialized on `main` (`https://github.com/the-farazz/FramePickAI.git
 
 ### Added
 - Complete repository documentation & knowledge-transfer system (`AGENTS.md`, `.agents/rules/framepick-workflow.md`, `.gitignore`, `docs/DEVELOPER_GUIDE.md` + 7-volume 50-chapter guide, `TECH_STACK.md`, `ARCHITECTURE.md`, `PROJECT_STATUS.md`, `CHANGELOG.md`, `ROADMAP.md`, `DECISIONS.md`, `TESTING.md`, `TROUBLESHOOTING.md`).
-- Initialized Git repository on `main` and pushed clean `66`-file baseline (`e5c5e02`) to private GitHub remote (`origin`).
+- Initialized Git repository on `main` and pushed clean `66`-file baseline (`e5c5e02`) to public GitHub remote (`origin`).
 
 ### Changed
 - Sanitized optional real-footage path lines in `tests/test_smart_auto_upgrade.py` to read from `FRAMEPICK_REAL_FOOTAGE_DIR` so no private client paths enter Git history.
 
 ### Deferred
 - Real-world read-only Auto Detect benchmark on `NWV_2270.MOV` (external source drive intentionally disconnected).
+
+---
+
+## [1.0.0] — Obsidian Studio Single-Window UI Redesign Deployed (2026-12-31, Commit `bbac287`)
+
+### Added
+- **Single-window persistent shell (`framepick/gui/main_window.py`)**: Persistent top header (`FramePick AI / by 6A Solutions`, 4 navigation tabs, live theme selector pill), persistent content host keeping all views alive via `grid()`/`grid_remove()` so switching tabs preserves state, and persistent contextual footer (`Local processing · Originals protected` + screen-specific actions).
+- **All 6 redesigned screens**: `Extractor` (idle queue & settings), `AI Photo Enhancer` (`EnhancerView`), `Video Tracker` (`VideoTrackerView`), `Processing History` (`HistoryView`, defaulting to `Batch History`), nested `Review Gallery` (`ReviewGalleryView`), and nested `Active Processing` (live preview frame, progress bars, queue icons, drive-wait alert banner, KPI strip). Compatible `Toplevel` wrappers preserved for standalone callers/tests.
+- **Pure-local vector icons (`framepick/gui/icons.py`)**: 2×-supersampled Pillow icons with theme-color caching plus rounded thumbnail and placeholder generators.
+- **Custom darkroom widgets (`framepick/gui/widgets.py`)**: `StudioCard`, `StudioButton`, `SegmentedControl`, `RoundedProgressBar`, `SplitExportBar`, `DonutProgressRing`, `StudioSlider`, `_DarkScrollbar` (slim auto-hiding dark pill scrollbar), `ScrollableFrame`, and `LazyThumbLoader` (single worker thread, bounded LRU `max_entries=120`, cancellation).
+- **Throttled live preview hook (`framepick/pipeline.py`)**: Optional `preview_callback` (default `None`), throttled to `≥ 0.5s` (`≤ 2 Hz`), downscaled to max width `640px` (`cv2.INTER_AREA`), BGR→RGB, delivered via drop-stale `queue.Queue(maxsize=2)`.
+- **Regression suite (`tests/test_obsidian_ui_redesign.py`)**: 5 automated tests verifying single-window state retention, independent manual checkboxes, failed enhancer visibility without duplicate inference, 3 live themes + responsive viewports, and preview-hook speed/memory benchmark.
+
+### Fixed
+- High-DPI (`200% DPI` on `2880×1800`) layout adjustments: removed fixed header/footer `grid_propagate(False)` heights, widened Enhancer right sidebar and wrapped it in `ScrollableFrame`, enforced uniform Video Tracker column widths, fixed `HistoryView` `initial_tab="batches"` initialization order, tightened Review Gallery frame-step controls, ensured uniform KPI strip theme colors and folder icon on Active Processing.
+
+### Testing Evidence (`-W error::ResourceWarning`, Isolated Temp Dir)
+- `test_obsidian_ui_redesign.py`: **5 / 5 PASS** (`23.04s`, `0` warnings; preview hook 120fr bench: Off `4.61s / 30.0 FPS / 7.4 MB` vs On `3.44s / 39.1 FPS / 7.6 MB`, 5 callbacks)
+- `test_audit_defect_fixes.py`: **4 / 4 PASS** (`9.47s`, `0` warnings)
+- `test_smart_auto_upgrade.py`: **PASS** (Phases 14A–C, `0` warnings; `G:` skipped)
+- `test_refinement_stability.py`: **9 / 9 PASS** (`19.99s`, `0` warnings)
+- `test_reliability_upgrade.py`: **15 / 15 PASS** (`10.10s`, `0` warnings)
+- `test_realesrgan_and_distortion.py`: **5 / 5 PASS** (`78.74s`, `0` warnings; `Zero runtime dependency on .staging`)
+
+### Deployment Status
+- **Deployed to Production & Pushed (`bbac287`)** (`2026-12-31`). Backup: `.cache/backup_before_obsidian_ui_20261231_175249`. Staging-only `rrdbnet.py` fallback excluded.
 
 ---
 

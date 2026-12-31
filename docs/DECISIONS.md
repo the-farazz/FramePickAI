@@ -109,5 +109,14 @@ Each record distinguishes **explicit historical/product directives** from **infe
 - **Reasoning:** *(Documented stack requirement)* Zero extra GUI install size, low idle RAM (~104 MB), fast startup.
 - **Alternatives Considered:** Elaborate web/Electron/Qt dashboards (explicitly avoided).
 - **Advantages:** Simple, offline, self-contained, fast to iterate.
-- **Limitations:** Platform-dependent widget quirks (e.g., `ttk.Treeview` options, main-thread variable ownership) require care.
+- **Limitations:** Platform-dependent widget quirks (e.g., `ttk.Treeview` options, main-thread variable ownership) and native rectangular 1px borders / OS dropdown styling remain inherent to Tkinter.
 - **Status:** Accepted.
+
+### ADR-013 — Single-Window Persistent Shell, Pure-Local Canvas Widgets & Throttled Live Preview
+- **Context:** The redesigned Obsidian Studio UI needed unified 4-tab navigation across 6 screens without losing queue, preview, filter, or scroll state—and without adding heavyweight GUI frameworks or hurting extraction FPS/RAM.
+- **Decision:** Keep all views instantiated inside one `tk.Tk` root and switch via `grid()`/`grid_remove()` (preserving compatible `Toplevel` wrappers); render 2×-supersampled vector icons via Pillow (`gui/icons.py`), custom darkroom controls/scrollbars/slider via Tkinter `Canvas` (`gui/widgets.py`), and thumbnails lazily on one bounded-LRU worker (`LazyThumbLoader`, `max_entries=120`); pass an optional `preview_callback` in `pipeline.py` throttled to `≤ 2 Hz` / `640px` through a drop-stale `queue.Queue(maxsize=2)`.
+- **Reasoning:** *(User-approved design & benchmark proof)* Preserves FramePick AI's lightweight offline Tkinter footprint (~`+0.2 MB` peak traced RAM, zero FPS regression on 120fr synthetic fixture) while matching the approved studio UI closely.
+- **Alternatives Considered:** Rewriting in Qt/PySide6 or Electron (rejected as unnecessary rewrite/bloat); unthrottled frame pushing (rejected due to GUI lag/RAM risk).
+- **Advantages:** Instant tab switching with zero state loss, crisp HiDPI icons/controls, zero external assets or CDN dependencies.
+- **Limitations:** Outer cards/buttons retain 1px rectangular Tkinter borders and native `ttk.Combobox`/`ttk.Spinbox` arrows.
+- **Status:** Accepted (`bbac287`, `2026-12-31`).

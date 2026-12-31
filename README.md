@@ -4,7 +4,7 @@
 
 **FramePick AI** is a 100% local, offline Windows desktop application and CLI utility that analyzes video footage, identifies the sharpest, open-eyed, camera-facing, distinct photographic moments, exports high-resolution landscape and smart 2:3 portrait photographs, and optionally enhances photographer-selected stills with Real-ESRGAN.
 
-> **Product Version:** `1.0.0` • **Status:** Production Deployed (`2026-12-31`), Development Frozen • **All 5 Production Regression Suites Passing (0 Warnings)**
+> **Product Version:** `1.0.0` • **Status:** Production Deployed (`2026-12-31`, commit `bbac287`), Development Frozen • **All 6 Production Regression Suites Passing (0 Warnings)**
 
 ---
 
@@ -31,7 +31,7 @@ FramePick AI solves that workflow by automatically evaluating video frames and e
 - **Camera-Style Naming & High-Quality Export** — `DSCL<num><seq>.JPG` (`3840×2160`) and `DSCP<num><seq>.JPG` (`2160×3240`), JPEG Quality 100 with true `4:4:4` chroma subsampling (`subsampling=0`), optional Lanczos upscaling and subtle optical sharpening, or lossless PNG.
 - **Independent AI Photo Enhancer** — Isolated `.venv-enhancer` worker running official `RealESRGAN_x2plus` / `RealESRGAN_x4plus` ONNX models (AMD/DirectML GPU, optional CUDA, or CPU fallback) with automatic Before/After saved preview, Up/Down keyboard navigation, bounded LRU cache, Fit/100% synchronized zoom & pan, and optional CSV provenance reconstruction.
 - **Reliability, Recovery & Video Tracker** — Windows sleep prevention (`SetThreadExecutionState`), source/output drive disconnect detection and auto-resume polling, SQLite processing & batch history, fingerprint-based duplicate detection, `Video Tracker` dashboard, incomplete batch recovery, `failed_videos.csv` diagnostics, and disk-space / atomic non-overwriting writes.
-- **Post-Export Review Gallery & 3 Studio Themes** — Frame stepping, 100% native face zoom, side-by-side comparison, optional manual crop, and live switching between `Obsidian Studio` (default), `Carbon Neutral`, and `Midnight Gold`.
+- **Obsidian Studio Single-Window Desktop UI (6 Redesigned Screens) & 3 Studio Themes** — Unified single-window navigation (`Extractor`, `AI Photo Enhancer`, `Video Tracker`, `History`, plus nested `Active Processing` and `Review Gallery`) preserving state across tab switches via `grid()`/`grid_remove()`, custom Canvas widgets (`StudioCard`, `StudioButton`, `SegmentedControl`, `RoundedProgressBar`, `SplitExportBar`, `DonutProgressRing`, `StudioSlider`, slim auto-hiding dark scrollbars), lazy rounded thumbnails (`LazyThumbLoader`), pure-local 2×-supersampled Pillow vector icons, throttled live video preview (`≤ 2 Hz`, `640px`), and live switching between `Obsidian Studio` (default), `Carbon Neutral`, and `Midnight Gold`.
 
 ## Supported Workflows
 
@@ -98,10 +98,10 @@ Or directly:
 .venv\Scripts\python.exe app.py
 ```
 
-1. Click **Select Folder** (or **Select Video** / **Select Multiple Videos**).
-2. Choose **Output Folder**, **Photography Mode** (`Auto Detect (Recommended)` default), **Best Photos / Video** (`5` default), **Analysis Mode** (`Full` examines every frame; `Fast Scan` strides and refines around peaks), **Format** (`jpeg` Q100 `4:4:4` default, or lossless `png`), **Output Resolution** (`2x Upscale (Full HD to 4K UHD)` default), and **Export Orientation** (`Both Landscape & Portrait` default).
-3. Click **Start Processing**. Progress, active time, paused/sleep/drive-wait buckets, and ETA update live.
-4. Use **Video Tracker** to audit completed/remaining videos by fingerprint, **History** to inspect past runs and batches, **Open Contact Sheet** / **Open Review Gallery** to inspect frames, and **AI Photo Enhancer** to enhance shortlisted photographs.
+1. Use **Extractor** to click **Add folder** or **Add videos** (`Select Folder / Videos`).
+2. Configure **Output folder**, **Photography mode** (`Auto Detect` default), **Photos per video** (`5` default), **Analysis** (`Full scan` examines every frame; `Fast scan` strides and refines around peaks), **Format** (`JPEG` Q100 `4:4:4` default, or lossless `PNG`), **Resolution** (`4K UHD · 2× upscale` default), and **Orientation** (`Both` default).
+3. Click **Start Processing**. The nested **Active Processing** screen displays a live throttled decoded frame preview (`≤ 2 Hz`, `640px`), current video and batch progress bars, live queue status icons, active/paused/sleep/drive-wait timing, KPI strip, and `Cancel` / `Pause` footer controls.
+4. Switch tabs anytime without losing state: **Video Tracker** (donut progress ring, 4 KPI counters, fingerprint status table, `Retry failed only` / `Process remaining`), **History** (`Batch History` & `Video History` with inline details and split export bar), nested **Review Gallery** (`100% Face Zoom`, `Compare`, `Manual Crop`, independent manual checkboxes, frame stepping `« -5` / `‹ Prev` / `Next ›` / `+5 »`), and **AI Photo Enhancer** (side-by-side saved Before/After, filmstrip check/fail badges, custom `StudioSlider`, scrollable settings sidebar, zero duplicate AI inference).
 
 ### Command-Line Usage (`extract_cli.py`)
 
@@ -146,10 +146,11 @@ Output/
 
 ## Current Development Status
 
-- **Version:** `1.0.0` (deployed `2026-12-31`, development currently **frozen**).
-- **Audit Fixes Deployed:** All 4 defects identified in the final production audit (`History Window` crash, `Review Gallery` crash, `AI Enhancer` background probe thread safety, and `ROI`/`Weights` dialog theme sync) are **fixed, deployed, and verified**.
-- **Tests:** All 5 production regression suites pass with **0 warnings** (`-W error::ResourceWarning`).
-- **Deferred Item:** Real-world read-only Auto Detect benchmark on `NWV_2270.MOV` is intentionally deferred while the external source drive is disconnected.
+- **Version:** `1.0.0` (deployed `2026-12-31`, UI implementation commit `bbac287`, development currently **frozen**).
+- **Obsidian Studio Single-Window UI Deployed:** All six approved screens, custom Canvas widgets, pure-local Pillow icons, lazy thumbnail loader, slim dark scrollbars, and throttled live frame preview are deployed and verified in production.
+- **Audit Fixes Deployed:** All 4 defects identified in the prior production audit (`History Window` crash, `Review Gallery` crash, `AI Enhancer` background probe thread safety, and `ROI`/`Weights` dialog theme sync) remain resolved and verified.
+- **Tests:** All **6 production regression suites** pass with **0 warnings** (`-W error::ResourceWarning`).
+- **Remaining Limitations:** Real-world `NWV_2270.MOV` Auto Detect benchmark is intentionally deferred while external drive `G:` is disconnected; physical `125%` DPI monitor verification was not run (verified live at `2880×1800 @ 200% DPI` + `1366×768` geometry); outer cards/buttons retain native 1px rectangular Tkinter borders and Windows `ttk` dropdown/spinner styling.
 
 See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for the live handover snapshot.
 
@@ -164,6 +165,6 @@ See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for the live handover snaps
 | [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) | Current status, deployed features, backups & handover notes |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md) | Chronological development & deployment history |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Approved priorities, deferred items & excluded scope |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | Architecture Decision Records (ADR-001 through ADR-012) |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Architecture Decision Records (ADR-001 through ADR-013) |
 | [docs/TESTING.md](docs/TESTING.md) | Test suites, verified commands, isolation rules & testing gaps |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Diagnostic playbooks and resolved historical defects |

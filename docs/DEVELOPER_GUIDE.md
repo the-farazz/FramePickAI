@@ -4,7 +4,7 @@
 
 Welcome to **FramePick AI by 6A Solutions**! This guide is written for a developer who knows basic Python and wants to understand the entire application from zero—including video processing, computer vision, AI models, databases, reliability, desktop UI, testing, and deployment—without needing access to any prior chat history.
 
-> **Authoritative Baseline:** Verified against the deployed production codebase (`v1.0.0`, `2026-12-31`). All 4 audit fixes are resolved and deployed; development is frozen.
+> **Authoritative Baseline:** Verified against the deployed production codebase (`v1.0.0`, commit `bbac287`, `2026-12-31`). Obsidian Studio single-window UI redesign and all 4 audit fixes are resolved and deployed; development is frozen.
 
 ---
 

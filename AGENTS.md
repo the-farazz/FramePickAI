@@ -6,8 +6,9 @@ This file is the **canonical workflow specification** for all AI coding agents w
 
 ## Current Baseline Notice
 
-- **Status:** Production `v1.0.0` deployed `2026-12-31`; **development is currently frozen**.
-- **Git state:** Initialized on branch `main`, tracking private remote `origin` (`https://github.com/the-farazz/FramePickAI.git`, initial commit `e5c5e02`). Do NOT commit or push without explicit approval.
+- **Status:** Production `v1.0.0` deployed `2026-12-31` (Obsidian Studio single-window UI redesign active); **development is currently frozen**.
+- **Git state:** Branch `main`, tracking **public** remote `origin` (`https://github.com/the-farazz/FramePickAI.git`, initial commit `e5c5e02`, latest UI implementation commit `bbac287`). Do NOT commit or push without explicit approval.
+- **Verification:** All **6 production regression suites** passing with **0 warnings** (`-W error::ResourceWarning`). Latest pre-UI backup: `.cache/backup_before_obsidian_ui_20261231_175249`.
 - **Deferred item:** Real-world `NWV_2270.MOV` Auto Detect benchmark is intentionally deferred while the external drive is offline.
 
 ---

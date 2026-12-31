@@ -1,6 +1,6 @@
 # System Architecture — FramePick AI
 
-Verified against the deployed production codebase (`v1.0.0`, `2026-12-31`).
+Verified against the deployed production codebase (`v1.0.0`, commit `bbac287`, `2026-12-31`).
 
 ---
 
@@ -66,7 +66,9 @@ sequenceDiagram
     M->>T: load_saved_theme_name() (.cache/ui_prefs.json)
     M->>T: apply_dark_theme(root) + DWM dark titlebar
     M->>H: Open .cache/processing_history.db & run safe schema migration
-    M->>M: Build Header, Source, Settings, Progress & KPI Dashboard
+    M->>M: Build Single-Window Shell (Header + Content Host + Footer)
+    M->>M: Instantiate Views (Extractor, Active Processing, Review Gallery, Enhancer, Video Tracker, History)
+    M->>M: Switch active view via grid() / grid_remove() (state always preserved)
     M->>H: list_incomplete_batches() (after GUI idle)
     alt Unresolved interrupted batch exists
         M->>R: Show IncompleteBatchRecoveryDialog
@@ -88,7 +90,7 @@ sequenceDiagram
 | **Reliability & Data** | `history.py`, `video_tracker.py`, `drive_monitor.py`, `power_manager.py`, `timing.py`, `error_diagnostics.py` | `sqlite3`, `ctypes`, `config.py`, `history.py` |
 | **Orchestration** | `pipeline.py` | Media, Analysis, Decision, Export, Reliability |
 | **AI Enhancement** | `enhancer/engine.py`, `enhancer/provenance.py`, `enhancer/rrdbnet.py`, `enhancer/worker.py` | `subprocess`, `cv2`, `PIL`, `onnxruntime-directml`, `psutil`, `torch` (setup only) |
-| **Presentation** | `gui/theme.py`, `gui/main_window.py`, `gui/enhancer_window.py`, `gui/history_window.py`, `gui/tracker_window.py`, `gui/review_gallery.py`, `gui/duplicate_dialogs.py` | `tkinter`, `PIL`, `cv2`, `pipeline.py`, `history.py`, `video_tracker.py`, `enhancer/engine.py` |
+| **Presentation** | `gui/theme.py`, `gui/icons.py`, `gui/widgets.py`, `gui/main_window.py`, `gui/enhancer_window.py`, `gui/history_window.py`, `gui/tracker_window.py`, `gui/review_gallery.py`, `gui/duplicate_dialogs.py` | `tkinter`, `PIL` (`ImageDraw`, `ImageTk`), `cv2`, `pipeline.py`, `history.py`, `video_tracker.py`, `enhancer/engine.py` |
 
 ---
 
@@ -101,6 +103,7 @@ sequenceDiagram
    - `quality_metrics.py` computes global/central/background sharpness, detail density, noise sigma, exposure, motion stability, `dHash`, `pHash`, and downscaled grayscale thumb.
    - `face_analyzer.py` runs MediaPipe Face Landmarker (supplemented by YuNet for crowded shots up to 20 faces) and computes original-resolution face/eye sharpness, EAR + blendshape eye openness, glasses check, head pose (transform matrix or `solvePnP`), iris gaze, and expression.
    - In `Auto Detect`, `LiveAutoDetector` provides provisional live mode/scene updates with hysteresis.
+   - When `preview_callback` is supplied, `pipeline.py` throttles live preview delivery to `≥ 0.5s` (`≤ 2 Hz`), resizes already-decoded frames to max width `640px` (`cv2.INTER_AREA`), converts BGR→RGB, and wraps the callback in `try/except: pass` so UI preview can never interrupt processing.
 4. **Scene segmentation**: `segment_video_scenes()` detects hard cuts (`dHash ≥ 22` and `pHash ≥ 20`), bridges temporary face dropouts (`≤ 1.10s`), applies time-based temporal smoothing (`±0.28s` half-window), and assigns final `SceneSegment` objects.
 5. **Pass 2 — Normalization & scoring**: `score_frames_by_scenes()` (Auto) or `score_frames()` (Manual/fixed) normalizes sharpness across comparable frames using the **5th–95th percentile**, applies `focus_miss_penalty`, `missing_face_penalty`, and `group_bonus`, and writes `total_score` (`0–100` heuristic).
 6. **Duplicate filtering & selection**: `select_distinct_frames_by_scenes()` or `select_distinct_frames()` picks up to `num_best` best + `num_alternatives` runner-up frames respecting `dHash`, `pHash`, `SSIM`, pose distance, and `min_time_sep_sec`.
@@ -141,11 +144,14 @@ sequenceDiagram
 
 ---
 
-## 7. Threading & GUI Event Model
+## 7. Single-Window Navigation, Threading & GUI Event Model
 
+- **Persistent Single-Window Shell (`FramePickApp`):** One `tk.Tk` root owns a persistent top header (`Extractor`, `AI Photo Enhancer`, `Video Tracker`, `History`, live theme pill), a content host, and a contextual footer (`Local processing · Originals protected` + active-view actions). All 6 views remain instantiated in memory and switch via `grid()` / `grid_remove()` — preserving queue selections, settings, Before/After previews, active progress, filters, and scroll position. Compatible `Toplevel` wrappers (`AIPhotoEnhancerWindow`, `VideoTrackerWindow`, `ProcessingHistoryWindow`, `ReviewGalleryWindow`) remain for standalone callers/tests.
+- **Pure-local icons & custom widgets:** `gui/icons.py` generates cached 2×-supersampled Pillow vector icons; `gui/widgets.py` provides `StudioCard`, `StudioButton`, `SegmentedControl`, `RoundedProgressBar`, `SplitExportBar`, `DonutProgressRing`, `StudioSlider`, `_DarkScrollbar` (slim auto-hiding dark pill scrollbar), `ScrollableFrame`, and `LazyThumbLoader`.
 - Tkinter widgets and `tk.Variable` objects are strictly owned by the **main thread**.
-- Background worker threads communicate back via `queue.Queue`.
-- Main windows poll queues on a `100 ms` `root.after()` loop (`FramePickApp` and `AIPhotoEnhancerWindow`).
+- Background worker threads communicate back via `queue.Queue` (and live preview frames pass through a bounded `queue.Queue(maxsize=2)` that drops stale frames).
+- `LazyThumbLoader` decodes rounded thumbnails on a single background thread with a bounded LRU cache (`max_entries=120`) and safe cancellation on view refresh/close.
+- Main windows poll queues on a `100 ms` `root.after()` loop (`FramePickApp` and `EnhancerView`).
 - Pause and cancel use `threading.Event` flags for cooperative, clean interruption between frames/tiles.
 
 ---

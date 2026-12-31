@@ -104,7 +104,7 @@ FramePick AI uses a **modular monolith** plus **one isolated AI enhancement work
 ├── setup.bat / run.bat          Windows setup & launch scripts
 ├── README.md / AGENTS.md        Intro & permanent AI agent instructions
 ├── .gitignore                   Protects DB, backups, media, venvs, models
-├── framepick/                   31 Python source modules
+├── framepick/                   33 Python source modules
 │   ├── config.py                Paths, defaults, mode weights, target dimensions
 │   ├── models_data.py           Shared dataclasses across modules
 │   ├── pipeline.py              Main extraction orchestrator
@@ -123,9 +123,9 @@ FramePick AI uses a **modular monolith** plus **one isolated AI enhancement work
 │   ├── timing.py                Active/pause/sleep/wait timer & weighted ETA
 │   ├── error_diagnostics.py     8 error categories & failed_videos.csv
 │   ├── enhancer/                Real-ESRGAN engine, worker, provenance, RRDBNet
-│   └── gui/                     Main window, theme, enhancer, tracker, history, review, duplicates
+│   └── gui/                     Single-window shell, theme, icons, widgets, enhancer, tracker, history, review, duplicates
 ├── models/                      Local AI weights (gitignored)
-├── tests/                       7 test suites + 2 enhancer benchmarks
+├── tests/                       8 test suites + 2 enhancer benchmarks
 ├── docs/                        Technical docs & this 50-chapter guide
 ├── .cache/                      SQLite DB, UI prefs, backups, pip cache (gitignored)
 ├── .tmp/                        Temporary workspace files (gitignored)
@@ -144,7 +144,7 @@ FramePick AI uses a **modular monolith** plus **one isolated AI enhancement work
 - **Execution flow:**
   1. `run.bat` sets `TEMP` and `TMP` to `.tmp\` inside the project folder and verifies `.venv\Scripts\python.exe` exists.
   2. `app.py` adds `PROJECT_ROOT` to `sys.path`, configures logging (`INFO`), creates `FramePickApp()`, and calls `app.run()` (`root.mainloop()`).
-  3. Inside `FramePickApp.__init__`: enables Windows DPI awareness → loads saved theme from `.cache/ui_prefs.json` → applies ttk dark theme & DWM titlebar → opens `.cache/processing_history.db` (running safe additive migrations) → builds widgets → checks `list_incomplete_batches()` to offer crash recovery if needed.
+  3. Inside `FramePickApp.__init__`: enables Windows DPI awareness → loads saved theme from `.cache/ui_prefs.json` → applies ttk dark theme & DWM titlebar → opens `.cache/processing_history.db` (running safe additive migrations) → builds single-window persistent shell (header, content host, contextual footer) and instantiates all 6 views (`grid()`/`grid_remove()` state retention) → checks `list_incomplete_batches()` to offer crash recovery if needed.
 - **Common failures:** Missing `.venv` (run `setup.bat`), or launching two copies simultaneously (avoid for concurrent DB writes).
 - **What not to break:** Keep `TEMP`/`TMP` redirection so recovery drives are never touched.
 
