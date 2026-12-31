@@ -77,7 +77,7 @@ from framepick.config import (
 from framepick.deduplicator import select_distinct_frames_by_scenes
 from framepick.enhancer.provenance import ProvenanceIndex
 from framepick.exporter import CSV_COLUMNS, export_video_results
-from framepick.gui.history_window import ProcessingHistoryWindow
+from framepick.gui.history_window import HistoryView, ProcessingHistoryWindow
 from framepick.gui.main_window import FramePickApp, _fmt_clock, _fmt_hms
 from framepick.history import (
     STATUS_CANCELLED,
@@ -618,7 +618,7 @@ def test_timing_batch_history_and_migration() -> None:
             # Open 2-tab ProcessingHistoryWindow & exercise Batch -> View Individual Videos
             app._open_history()
             hw = app._history_window
-            assert hw is not None and isinstance(hw, ProcessingHistoryWindow)
+            assert hw is not None and isinstance(hw, (ProcessingHistoryWindow, HistoryView))
             assert len(hw._displayed_batches) == 3
             hw._notebook.select(hw._batch_tab)
             hw._batch_tree.selection_set(b1.batch_id)

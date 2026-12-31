@@ -1,7 +1,16 @@
-"""Main dark-themed desktop application window for FramePick AI.
+"""FramePick AI — Obsidian Studio Single-Window Desktop Application.
 
-Automated primary workflow: Select Folder -> Start Processing -> Export Best Photos.
-No reference photos, no comparison with existing photos, no manual approval gate.
+Unifies all 6 approved screens inside ONE persistent tk.Tk root with one persistent header
+(logo, brand, 4 primary nav tabs: Extractor, AI Photo Enhancer, Video Tracker, History,
+and live theme selector pill) and one contextual bottom footer.
+
+Nested under Extractor:
+  - Screen 1: Idle Extractor (01-Extractor.png)
+  - Screen 6: Active Processing (06-Active-Processing.png)
+  - Screen 5: Review Gallery (05-Review-Gallery.png)
+
+All views remain alive in memory via grid()/grid_remove() so switching tabs never loses
+selections, queue, settings, previews, progress, filters, or scroll position.
 """
 
 from __future__ import annotations
@@ -29,27 +38,24 @@ from framepick.config import (
     MODE_DESCRIPTIONS,
     MODE_WEIGHTS,
     ORIENT_BOTH,
+    ORIENT_LANDSCAPE,
+    ORIENT_PORTRAIT,
     OUTPUT_RESOLUTION_MODES,
     PHOTOGRAPHY_MODES,
     RES_2X_UHD,
     RES_CUSTOM,
+    RES_ORIGINAL,
     WEIGHT_KEYS,
     ExtractionConfig,
 )
 from framepick.drive_monitor import DriveMonitor, DriveWaitController
 from framepick.gui.duplicate_dialogs import BulkDuplicateSummaryDialog, SingleDuplicateDialog
-from framepick.gui.enhancer_window import AIPhotoEnhancerWindow
-from framepick.gui.history_window import ProcessingHistoryWindow
-from framepick.gui.review_gallery import ReviewGalleryWindow
+from framepick.gui.enhancer_window import EnhancerView
+from framepick.gui.history_window import HistoryView, _BatchDetailsDialog
+from framepick.gui.icons import get_icon
+from framepick.gui.review_gallery import ReviewGalleryView
 from framepick.gui.theme import (
-    BG_INPUT,
-    BG_PANEL,
-    BG_ROOT,
-    BORDER,
-    FG_MUTED,
-    FG_TEXT,
     THEME_NAMES,
-    WARNING,
     apply_dark_theme,
     enable_dark_titlebar,
     enable_windows_dpi_awareness,
@@ -57,7 +63,15 @@ from framepick.gui.theme import (
     get_theme_palette,
     save_theme_name,
 )
-from framepick.gui.tracker_window import IncompleteBatchRecoveryDialog, VideoTrackerWindow
+from framepick.gui.tracker_window import IncompleteBatchRecoveryDialog, VideoTrackerView
+from framepick.gui.widgets import (
+    LazyThumbLoader,
+    RoundedProgressBar,
+    ScrollableFrame,
+    SegmentedControl,
+    StudioButton,
+    StudioCard,
+)
 from framepick.history import (
     BATCH_STATUS_CANCELLED,
     BATCH_STATUS_COMPLETED_ERRORS,
@@ -71,12 +85,10 @@ from framepick.history import (
 )
 from framepick.models_data import ProgressUpdate, SelectedCandidate, VideoExtractionResult
 from framepick.pipeline import FramePickPipeline, discover_videos
-from framepick.video_io import iter_video_frames
-from framepick.video_tracker import VideoTrackerEngine
+from framepick.video_io import iter_video_frames, probe_video
 
 
 def _fmt_hms(sec: Optional[float]) -> str:
-    """Format seconds strictly as HH:MM:SS (or --:--:-- when unknown)."""
     if sec is None or sec < 0:
         return "--:--:--"
     total = int(sec)
@@ -89,17 +101,39 @@ def _fmt_eta(sec: Optional[float]) -> str:
     return _fmt_hms(sec)
 
 
+def _fmt_mmss(sec: float) -> str:
+    if sec <= 0:
+        return "—"
+    total = int(round(sec))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
 def _fmt_clock(dt: datetime, reference_start: Optional[datetime] = None) -> str:
-    """Format local wall clock as HH:MM:SS AM/PM, including date when spanning midnight."""
     if reference_start is not None and dt.date() != reference_start.date():
         return dt.strftime("%Y-%m-%d %I:%M:%S %p")
     return dt.strftime("%I:%M:%S %p")
 
 
-def _truncate_filename(name: str, max_len: int = 24) -> str:
-    if len(name) <= max_len:
-        return name
-    return name[: max_len - 3] + "..."
+_MODE_DISPLAY_TO_VAL = {
+    "Auto Detect": MODE_AUTO,
+    "Portrait": "Portrait",
+    "Couple": "Couple",
+    "Family Group": "Family Group",
+    "Candid": "Candid",
+    "Movement": "Movement",
+    "Details": "Details",
+    "Manual": "Manual",
+}
+_MODE_VAL_TO_DISPLAY = {v: k for k, v in _MODE_DISPLAY_TO_VAL.items()}
+
+_RES_DISPLAY_TO_VAL = {
+    "4K UHD · 2× upscale": RES_2X_UHD,
+    "Original Resolution": RES_ORIGINAL,
+    "Custom Resolution": RES_CUSTOM,
+}
+_RES_VAL_TO_DISPLAY = {v: k for k, v in _RES_DISPLAY_TO_VAL.items()}
 
 
 class _ROISelectorDialog(tk.Toplevel):
@@ -243,1124 +277,1337 @@ class _WeightsDialog(tk.Toplevel):
 
 
 class FramePickApp:
-    """Main desktop GUI controller."""
+    """Single-window Obsidian Studio desktop controller unifying all 6 approved screens."""
 
     def __init__(self, history_db_path: Optional[str | Path] = None, check_recovery: bool = True) -> None:
         enable_windows_dpi_awareness()
         self.root = tk.Tk()
         self.root.title("FramePick AI — Automated Local Video Frame Extractor")
-        self.root.geometry("1180x930")
-        self.root.minsize(960, 720)
-        apply_dark_theme(self.root)
-        self._theme_var = tk.StringVar(value=get_active_theme_name())
-        self._kpi_tiles: list[tk.Frame] = []
-        self._header_divider: Optional[tk.Frame] = None
+        self._active_theme = get_active_theme_name()
+        apply_dark_theme(self.root, theme_name=self._active_theme)
+        self._palette = get_theme_palette(self._active_theme)
+        self.root.geometry("1500x920")
+        self.root.minsize(1024, 680)
+        enable_dark_titlebar(self.root, caption_hex=self._palette["bg_header"])
 
-        self._history = ProcessingHistoryStore(db_path=history_db_path)
-        self._history.recover_interrupted_jobs()
-        if history_db_path is None:
-            self._history.import_existing_csv_reports([DEFAULT_OUTPUT_DIR])
-        self._tracker_engine = VideoTrackerEngine(self._history)
-        self._history_window: Optional[ProcessingHistoryWindow] = None
-        self._enhancer_window: Optional[AIPhotoEnhancerWindow] = None
-        self._tracker_window: Optional[VideoTrackerWindow] = None
+        self._history = ProcessingHistoryStore(history_db_path)
+        self._drive_monitor = DriveMonitor()
         self._drive_wait_ctrl = DriveWaitController(poll_interval_sec=5.0)
-        self._active_parent_batch_id: str = ""
-        self._last_failed_video_paths: list[Path] = []
-        self._sleep_dur_sec: float = 0.0
-        self._drive_wait_dur_sec: float = 0.0
-        self._active_wall_sec: float = 0.0
-        self._current_batch_status: str = ""
-        self._drive_wait_kind: str = ""
-        self._drive_wait_root: str = ""
+        self._thumb_loader = LazyThumbLoader(self.root, max_entries=120)
 
         self._video_paths: list[Path] = []
-        self._manual_roi: Optional[tuple[float, float, float, float]] = None
-        self._custom_weights: dict[str, float] = dict(MODE_WEIGHTS["Portrait"])
-        self._results: list[VideoExtractionResult] = []
+        self._video_meta_cache: dict[str, tuple[float, int, int]] = {}  # key -> (dur_sec, w, h)
+        self._queue_statuses: dict[str, str] = {}  # key -> Ready/Pending/Processing/Completed/Failed
+        self._selected_queue_idx: int = 0
         self._all_candidates: list[SelectedCandidate] = []
+        self._last_contact_sheet: Optional[Path] = None
+        self._last_output_dir: Path = DEFAULT_OUTPUT_DIR
+        self._last_export_settings: dict[str, object] = {}
+        self._manual_roi: Optional[tuple[float, float, float, float]] = None
+        self._custom_weights: Optional[dict[str, float]] = None
+        self._active_batch_id: Optional[str] = None
+        self._active_parent_batch_id: str = ""
+        self._active_video_path: Optional[Path] = None
+        self._last_failed_count: int = 0
+        self._last_failed_batch_id: Optional[str] = None
+        self._batch_started_wall_dt: Optional[datetime] = None
 
         self._pause_event = threading.Event()
         self._cancel_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
         self._ui_queue: queue.Queue = queue.Queue()
+        self._preview_queue: queue.Queue = queue.Queue(maxsize=2)
+        self._active_preview_photo: Optional[ImageTk.PhotoImage] = None
+        self._active_preview_rgb: Optional[np.ndarray] = None
 
-        # Real-time timer & batch progress tracking (monotonic durations + wall-clock timestamps)
+        # Timing & status state
         self._is_running: bool = False
         self._is_paused: bool = False
         self._run_started_mono: Optional[float] = None
-        self._run_started_wall: Optional[datetime] = None
-        self._run_finished_wall: Optional[datetime] = None
         self._pause_started_mono: Optional[float] = None
         self._paused_total_sec: float = 0.0
         self._final_elapsed_sec: Optional[float] = None
         self._final_paused_sec: Optional[float] = None
-        self._final_wall_sec: Optional[float] = None
-        self._finished_clock_str: Optional[str] = None
-        self._was_cancelled: bool = False
+        self._sleep_total_sec: float = 0.0
+        self._drive_wait_total_sec: float = 0.0
         self._overall_fraction: float = 0.0
-        self._last_pipeline_eta_sec: Optional[float] = None
-        self._last_eta_mono: Optional[float] = None
-        self._last_remaining_sec: Optional[float] = None
-        self._active_batch_id: Optional[str] = None
-        self._pending_skipped_count: int = 0
-        self._batch_total_videos: int = 0
-        self._batch_videos_completed: int = 0
-        self._batch_failed_videos: int = 0
-        self._batch_skipped_videos: int = 0
-        self._batch_best_landscape: int = 0
-        self._batch_best_portrait: int = 0
-        self._batch_alt_landscape: int = 0
-        self._batch_alt_portrait: int = 0
-        self._batch_landscape_exported: int = 0
-        self._batch_portrait_exported: int = 0
+        self._video_fraction: float = 0.0
+        self._current_eta_sec: Optional[float] = None
         self._alt_stats_visible: bool = False
+        self._adv_open: bool = False
+        self._active_details_open: bool = False
+        self._drive_banner_visible: bool = False
 
-        # Variables
+        # Core settings vars (preserve exact defaults!)
+        self._theme_var = tk.StringVar(value=self._active_theme)
         self._output_var = tk.StringVar(value=str(DEFAULT_OUTPUT_DIR))
         self._mode_var = tk.StringVar(value=MODE_AUTO)
+        self._mode_disp_var = tk.StringVar(value=_MODE_VAL_TO_DISPLAY.get(MODE_AUTO, "Auto Detect"))
         self._analysis_var = tk.StringVar(value="full")
-        self._num_best_var = tk.IntVar(value=5)
-        self._num_alt_var = tk.IntVar(value=3)
+        self._count_var = tk.IntVar(value=5)
+        self._alt_count_var = tk.IntVar(value=3)
         self._min_sep_var = tk.DoubleVar(value=1.5)
-        self._format_var = tk.StringVar(value="jpeg")
-        self._jpeg_q_var = tk.IntVar(value=100)
         self._res_mode_var = tk.StringVar(value=RES_2X_UHD)
-        self._orientation_var = tk.StringVar(value=ORIENT_BOTH)
+        self._res_disp_var = tk.StringVar(value=_RES_VAL_TO_DISPLAY.get(RES_2X_UHD, "4K UHD · 2× upscale"))
+        self._orient_var = tk.StringVar(value=ORIENT_BOTH)
+        self._format_var = tk.StringVar(value="jpeg")
+        self._format_disp_var = tk.StringVar(value="JPEG")
+        self._jpeg_quality_var = tk.IntVar(value=100)
         self._custom_w_var = tk.IntVar(value=3840)
         self._custom_h_var = tk.IntVar(value=2160)
         self._subtle_sharpen_var = tk.BooleanVar(value=False)
 
-        self._status_var = tk.StringVar(value="Ready — Select video folder or files, then click Start Processing.")
-        # Phase 8 Live Auto Detection vars
-        self._selected_mode_var = tk.StringVar(value=MODE_AUTO)
-        self._detected_mode_var = tk.StringVar(value="--")
-        self._primary_subjects_var = tk.StringVar(value="--")
-        self._confidence_var = tk.StringVar(value="--")
-        self._scene_num_var = tk.StringVar(value="--")
-        self._video_prog_pct_var = tk.StringVar(value="0%")
-
-        # Phase 9 Time Dashboard vars (all 8 simultaneous)
-        self._started_at_var = tk.StringVar(value="--:--:--")
-        self._elapsed_label_var = tk.StringVar(value="Active Processing Time")
-        self._elapsed_var = tk.StringVar(value="00:00:00")
+        # Live dashboard vars
+        self._src_count_var = tk.StringVar(value="0 videos")
+        self._src_crumb_var = tk.StringVar(value="No folder selected")
+        self._idle_status_var = tk.StringVar(value="Ready to process")
+        self._idle_progress_right_var = tk.StringVar(value="0 of 0 videos")
+        self._active_status_badge_var = tk.StringVar(value="●  Running")
+        self._active_vid_count_var = tk.StringVar(value="0 of 0")
+        self._active_vid_name_var = tk.StringVar(value="Waiting...")
+        self._active_vid_pct_var = tk.StringVar(value="0%")
+        self._active_vid_frames_var = tk.StringVar(value="0 of 0 frames")
+        self._active_vid_mode_var = tk.StringVar(value="Auto Detect")
+        self._active_batch_pct_var = tk.StringVar(value="0%")
+        self._active_best_tot_var = tk.StringVar(value="0")
+        self._active_lp_var = tk.StringVar(value="0 / 0")
+        self._active_completed_var = tk.StringVar(value="0 / 0")
+        self._active_frames_var = tk.StringVar(value="0")
+        self._active_fps_var = tk.StringVar(value="0.0 FPS")
+        self._active_time_var = tk.StringVar(value="00:00:00")
+        self._active_eta_var = tk.StringVar(value="--:--:--")
         self._paused_dur_var = tk.StringVar(value="00:00:00 / 00:00:00 / 00:00:00")
-        self._sleep_dur_var = tk.StringVar(value="00:00:00")
-        self._drive_wait_dur_var = tk.StringVar(value="00:00:00")
-        self._wall_dur_var = tk.StringVar(value="00:00:00")
-        self._success_pct_var = tk.StringVar(value="0.0%")
-        self._batch_status_var = tk.StringVar(value="Idle")
-        self._folder_summary_var = tk.StringVar(value="No folder selected — open Video Tracker to audit all history.")
-        self._drive_warn_var = tk.StringVar(value="")
-        self._eta_var = tk.StringVar(value="--:--:--")
-        self._completion_clock_var = tk.StringVar(value="--:--:--")
-        self._finished_at_var = tk.StringVar(value="--")
-        self._active_dur_var = tk.StringVar(value="00:00:00")
-        self._progress_pct_var = tk.StringVar(value="0.0%")
+        self._active_details_txt_var = tk.StringVar(value="")
+        self._drive_alert_var = tk.StringVar(value="")
+        self._roi_status_var = tk.StringVar(value="Full frame (auto)")
 
-        # Phase 9 & 10 Processing + Best/Alternative separated counters
-        self._cur_video_var = tk.StringVar(value="-")
-        self._total_videos_var = tk.StringVar(value="0")
-        self._videos_progress_var = tk.StringVar(value="0 / 0")
-        self._remaining_videos_var = tk.StringVar(value="0")
-        self._failed_skipped_var = tk.StringVar(value="0 / 0")
-        self._speed_var = tk.StringVar(value="0.0 FPS")
-        self._frames_var = tk.StringVar(value="0")
-        self._selected_var = tk.StringVar(value="0")
-        self._landscape_exported_var = tk.StringVar(value="0")
-        self._portrait_exported_var = tk.StringVar(value="0")
-        self._best_total_var = tk.StringVar(value="0")
-        self._alt_landscape_var = tk.StringVar(value="0")
-        self._alt_portrait_var = tk.StringVar(value="0")
-        self._alt_total_var = tk.StringVar(value="0")
-        self._grand_total_exported_var = tk.StringVar(value="0")
-        self._roi_label_var = tk.StringVar(value="Region: Auto (Full Frame)")
-        self._mode_desc_var = tk.StringVar(value=MODE_DESCRIPTIONS[MODE_AUTO])
+        # Navigation state
+        self._current_tab = "extractor"  # extractor | enhancer | tracker | history
+        self._extractor_subview = "idle"  # idle | active | gallery
+        self._is_destroyed = False
+        self._poll_after_id: Optional[str] = None
+        self._tick_after_id: Optional[str] = None
 
-        self._build_ui()
+        # Compat refs (views live embedded inside ONE window!)
+        self._enhancer_window: Optional[EnhancerView] = None
+        self._tracker_window: Optional[VideoTrackerView] = None
+        self._history_window: Optional[HistoryView] = None
+
+        self._build_shell()
+        self._switch_tab("extractor")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.after(100, self._poll_queue)
-        self.root.after(1000, self._tick_stats)
+
+        self._poll_after_id = self.root.after(100, self._poll_queue)
+        self._tick_after_id = self.root.after(250, self._tick_timer)
         if check_recovery:
             self.root.after(300, self._check_incomplete_batches_on_launch)
 
-    def _build_ui(self) -> None:
-        p = get_theme_palette()
-        # Studio Header Bar
-        hdr = ttk.Frame(self.root, style="Header.TFrame", padding=(18, 11, 18, 11))
-        hdr.pack(fill="x")
-        title_grp = ttk.Frame(hdr, style="Header.TFrame")
-        title_grp.pack(side="left", fill="y")
-        title_top = ttk.Frame(title_grp, style="Header.TFrame")
-        title_top.pack(anchor="w")
-        ttk.Label(title_top, text=f"{__app_name__}", style="HeaderTitle.TLabel").pack(side="left")
-        ttk.Label(title_top, text="6A SOLUTIONS", style="BrandPill.TLabel").pack(side="left", padx=(10, 0), pady=(3, 0))
-        ttk.Label(
-            title_grp,
-            text="100% Local  •  Offline  •  Select Folder → Start Processing → Export Best Photos",
-            style="HeaderSubtitle.TLabel",
-        ).pack(anchor="w", pady=(2, 0))
+    # ------------------------------------------------------------------
+    # Persistent Single-Window Shell (Header + Content Host + Footer)
+    # ------------------------------------------------------------------
+    def _build_shell(self) -> None:
+        p = self._palette
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(2, weight=1)
 
-        self._history_btn = ttk.Button(hdr, text="History", style="HeaderBtn.TButton", command=self._open_history)
-        self._history_btn.pack(side="right", pady=(2, 0))
-        self._tracker_btn = ttk.Button(hdr, text="Video Tracker", style="HeaderBtn.TButton", command=self._open_tracker)
-        self._tracker_btn.pack(side="right", padx=(0, 8), pady=(2, 0))
-        self._enhancer_btn = ttk.Button(hdr, text="AI Photo Enhancer", style="Accent.TButton", command=self._open_enhancer)
-        self._enhancer_btn.pack(side="right", padx=(0, 10), pady=(2, 0))
+        # ---- Persistent Top Header ----
+        hdr = tk.Frame(self.root, bg=p["bg_header"])
+        hdr.grid(row=0, column=0, sticky="ew")
+        hdr.columnconfigure(2, weight=1)
+        self._hdr = hdr
 
-        theme_grp = ttk.Frame(hdr, style="Header.TFrame")
-        theme_grp.pack(side="right", padx=(0, 12), pady=(2, 0))
-        ttk.Label(theme_grp, text="Theme:", style="HeaderMuted.TLabel").pack(side="left", padx=(0, 6))
-        self._theme_cb = ttk.Combobox(
-            theme_grp,
-            textvariable=self._theme_var,
-            values=THEME_NAMES,
-            state="readonly",
-            width=15,
+        # Brand block
+        brand = tk.Frame(hdr, bg=p["bg_header"])
+        brand.grid(row=0, column=0, sticky="w", padx=(14, 14), pady=6)
+        self._brand = brand
+        self._logo_lbl = tk.Label(brand, bg=p["bg_header"], image=get_icon("brand_logo", 28, p["accent_bright"], master=self.root))
+        self._logo_lbl.pack(side="left", padx=(0, 8))
+        bt = tk.Frame(brand, bg=p["bg_header"])
+        bt.pack(side="left")
+        self._bt = bt
+        self._brand_name_lbl = tk.Label(bt, text="FramePick AI", bg=p["bg_header"], fg=p["fg_text"], font=("Segoe UI", 12, "bold"))
+        self._brand_name_lbl.pack(anchor="w")
+        self._brand_sub_lbl = tk.Label(bt, text="by 6A Solutions", bg=p["bg_header"], fg=p["fg_muted"], font=("Segoe UI", 8))
+        self._brand_sub_lbl.pack(anchor="w")
+
+        self._brand_sep = tk.Frame(hdr, width=1, height=26, bg=p["border"])
+        self._brand_sep.grid(row=0, column=1, sticky="ns", pady=10, padx=(0, 8))
+
+        # 4 Primary Navigation Tabs
+        nav = tk.Frame(hdr, bg=p["bg_header"])
+        nav.grid(row=0, column=2, sticky="w", padx=4)
+        self._nav_frame = nav
+        self._nav_tabs: dict[str, tuple[tk.Frame, tk.Label, tk.Label, tk.Frame, str]] = {}
+        tab_defs = (
+            ("extractor", "Extractor", "nav_extractor"),
+            ("enhancer", "AI Photo Enhancer", "nav_enhancer"),
+            ("tracker", "Video Tracker", "nav_tracker"),
+            ("history", "History", "nav_history"),
         )
-        self._theme_cb.pack(side="left")
-        self._theme_cb.bind("<<ComboboxSelected>>", self._on_theme_change)
+        for key, title, icon_name in tab_defs:
+            tf = tk.Frame(nav, bg=p["bg_header"], cursor="hand2", takefocus=1)
+            tf.pack(side="left", padx=(0, 10), fill="y")
+            row_f = tk.Frame(tf, bg=p["bg_header"])
+            row_f.pack(padx=4, pady=(10, 8))
+            ic_lbl = tk.Label(row_f, bg=p["bg_header"], cursor="hand2")
+            ic_lbl.pack(side="left", padx=(0, 6))
+            tx_lbl = tk.Label(row_f, text=title, bg=p["bg_header"], font=("Segoe UI", 9, "bold"), cursor="hand2")
+            tx_lbl.pack(side="left")
+            bar = tk.Frame(tf, height=3, bg=p["bg_header"])
+            bar.pack(fill="x", side="bottom")
+            for w in (tf, row_f, ic_lbl, tx_lbl):
+                w.bind("<ButtonRelease-1>", lambda _e, k=key: self._switch_tab(k))
+            tf.bind("<Return>", lambda _e, k=key: self._switch_tab(k))
+            tf.bind("<space>", lambda _e, k=key: self._switch_tab(k))
+            self._nav_tabs[key] = (tf, ic_lbl, tx_lbl, bar, icon_name)
 
-        self._header_divider = tk.Frame(self.root, bg=p["border"], height=1)
-        self._header_divider.pack(fill="x")
+        self._theme_sep = tk.Frame(hdr, width=1, height=26, bg=p["border"])
+        self._theme_sep.grid(row=0, column=3, sticky="ns", pady=10, padx=(0, 8))
 
-        body = ttk.Frame(self.root, padding=(16, 10, 16, 12))
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=1)
+        # Right Theme Selector Pill
+        self._theme_pill = tk.Frame(hdr, bg=p["bg_input"], highlightbackground=p["border"], highlightthickness=1, cursor="hand2", takefocus=1)
+        self._theme_pill.grid(row=0, column=4, sticky="e", padx=(0, 14), pady=8)
+        self._theme_icon = tk.Label(self._theme_pill, bg=p["bg_input"], image=get_icon("palette", 15, p["fg_muted"], master=self.root))
+        self._theme_icon.pack(side="left", padx=(10, 6), pady=6)
+        self._theme_lbl = tk.Label(self._theme_pill, textvariable=self._theme_var, bg=p["bg_input"], fg=p["fg_text"], font=("Segoe UI", 9))
+        self._theme_lbl.pack(side="left", pady=6)
+        self._theme_chev = tk.Label(self._theme_pill, bg=p["bg_input"], image=get_icon("chevron_down", 13, p["fg_muted"], master=self.root))
+        self._theme_chev.pack(side="left", padx=(6, 10), pady=6)
+        for w in (self._theme_pill, self._theme_icon, self._theme_lbl, self._theme_chev):
+            w.bind("<ButtonRelease-1>", self._show_theme_menu)
+
+        self._hdr_divider = tk.Frame(self.root, height=1, bg=p["border"])
+        self._hdr_divider.grid(row=1, column=0, sticky="ew")
+
+        # ---- Persistent Content Host ----
+        self._content_host = tk.Frame(self.root, bg=p["bg_root"])
+        self._content_host.grid(row=2, column=0, sticky="nsew")
+        self._content_host.columnconfigure(0, weight=1)
+        self._content_host.rowconfigure(0, weight=1)
+
+        # Build Extractor subviews immediately
+        self._extractor_idle_view = self._build_extractor_idle(self._content_host)
+        self._extractor_active_view = self._build_extractor_active(self._content_host)
+        self._gallery_view = ReviewGalleryView(
+            self._content_host,
+            [],
+            self._last_output_dir,
+            on_back=self._back_from_gallery,
+            on_footer_update=self._refresh_footer,
+            embedded=True,
+        )
+
+        # Lazy-built persistent tab views (kept alive once created so state never resets!)
+        self._enhancer_window = EnhancerView(
+            self._content_host,
+            default_output_dir=DEFAULT_OUTPUT_DIR,
+            probe_hardware=False,
+            embedded=True,
+            on_footer_update=self._refresh_footer,
+        )
+        self._tracker_window = VideoTrackerView(
+            self._content_host,
+            self._history,
+            initial_paths=[],
+            on_queue_videos=self._queue_from_tracker,
+            on_open_history=lambda: self._switch_tab("history"),
+            on_footer_update=self._refresh_footer,
+            embedded=True,
+        )
+        self._history_window = HistoryView(
+            self._content_host,
+            self._history,
+            on_process_again=self._process_single_from_history,
+            initial_tab="batches",
+            embedded=True,
+            on_footer_update=self._refresh_footer,
+        )
+
+        # ---- Persistent Bottom Footer ----
+        self._ft_divider = tk.Frame(self.root, height=1, bg=p["border"])
+        self._ft_divider.grid(row=3, column=0, sticky="ew")
+
+        ft = tk.Frame(self.root, bg=p["bg_header"])
+        ft.grid(row=4, column=0, sticky="ew")
+        ft.columnconfigure(1, weight=1)
+        self._footer = ft
+
+        trust = tk.Frame(ft, bg=p["bg_header"])
+        trust.grid(row=0, column=0, sticky="w", padx=18, pady=12)
+        self._trust = trust
+        self._shield_icon = tk.Label(trust, bg=p["bg_header"], image=get_icon("shield_check", 16, p["fg_muted"], master=self.root))
+        self._shield_icon.pack(side="left", padx=(0, 8))
+        self._trust_lbl = tk.Label(trust, text="Local processing  ·  Originals protected", bg=p["bg_header"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._trust_lbl.pack(side="left")
+
+        self._footer_actions = tk.Frame(ft, bg=p["bg_header"])
+        self._footer_actions.grid(row=0, column=2, sticky="e", padx=18, pady=8)
+
+    # ------------------------------------------------------------------
+    # Screen 1 — Idle Extractor (01-Extractor.png)
+    # ------------------------------------------------------------------
+    def _build_extractor_idle(self, parent: tk.Misc) -> tk.Frame:
+        p = self._palette
+        root_f = tk.Frame(parent, bg=p["bg_root"])
+        root_f.columnconfigure(0, weight=1)
+        root_f.rowconfigure(0, weight=1)
+        self._idle_root = root_f
+
+        body = tk.Frame(root_f, bg=p["bg_root"])
+        body.grid(row=0, column=0, sticky="nsew", padx=16, pady=(14, 10))
+        body.columnconfigure(0, weight=19, minsize=480)
+        body.columnconfigure(1, weight=11, minsize=340)
         body.rowconfigure(0, weight=1)
+        self._idle_body = body
 
-        # 1. Input Videos
-        src_box = ttk.LabelFrame(body, text=" 1. Source Wedding Videos (Read-Only — Never Modified) ", padding=10)
-        src_box.grid(row=0, column=0, sticky="nsew", pady=(0, 8))
-        src_box.columnconfigure(0, weight=1)
-        src_box.rowconfigure(1, weight=1)
+        # ---- Left Card: Source videos ----
+        sc = StudioCard(body)
+        sc.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        sc.columnconfigure(0, weight=1)
+        sc.rowconfigure(2, weight=1)
+        self._src_card = sc
 
-        src_btns = ttk.Frame(src_box, style="Panel.TFrame")
-        src_btns.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        ttk.Button(src_btns, text="Select Folder", style="Accent.TButton", command=self._add_folder).pack(side="left", padx=(0, 6))
-        ttk.Button(src_btns, text="Select Video", command=self._add_single_video).pack(side="left", padx=(0, 6))
-        ttk.Button(src_btns, text="Select Multiple Videos", command=self._add_multiple_videos).pack(side="left", padx=(0, 6))
-        ttk.Button(src_btns, text="Clear List", command=self._clear_videos).pack(side="right")
-        ttk.Button(src_btns, text="Retry Failed Only", command=self._quick_retry_failed).pack(side="right", padx=(0, 6))
-        ttk.Button(src_btns, text="Folder Status", command=self._open_tracker_for_queue).pack(side="right", padx=(0, 6))
+        sh = tk.Frame(sc, bg=p["bg_panel"])
+        sh.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 8))
+        sh.columnconfigure(1, weight=1)
+        self._src_hdr = sh
+        self._src_title = tk.Label(sh, text="Source videos", bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 13, "bold"))
+        self._src_title.grid(row=0, column=0, sticky="w")
+        self._src_cnt_lbl = tk.Label(sh, textvariable=self._src_count_var, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._src_cnt_lbl.grid(row=0, column=1, sticky="w", padx=(10, 0))
+        self._add_folder_btn = StudioButton(sh, text="Add folder", icon="folder", icon_size=14, pady=6, padx=12, command=self._add_folder)
+        self._add_folder_btn.grid(row=0, column=2, padx=(0, 8))
+        self._add_videos_btn = StudioButton(sh, text="Add videos", icon="play", icon_right="chevron_down", icon_size=13, pady=6, padx=12, command=self._show_add_videos_menu)
+        self._add_videos_btn.grid(row=0, column=3)
 
-        ttk.Label(src_box, textvariable=self._folder_summary_var, style="Dim.TLabel").grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(4, 0)
+        sub_row = tk.Frame(sc, bg=p["bg_panel"])
+        sub_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
+        sub_row.columnconfigure(1, weight=1)
+        self._src_sub_row = sub_row
+        self._src_crumb_icon = tk.Label(sub_row, bg=p["bg_panel"], image=get_icon("folder", 14, p["fg_muted"], master=self.root))
+        self._src_crumb_icon.grid(row=0, column=0, padx=(0, 6))
+        self._src_crumb_lbl = tk.Label(sub_row, textvariable=self._src_crumb_var, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9), anchor="w")
+        self._src_crumb_lbl.grid(row=0, column=1, sticky="ew")
+        self._clear_list_btn = StudioButton(sub_row, text="Clear list", variant="link", font=("Segoe UI", 9), padx=2, pady=1, command=self._clear_list)
+        self._clear_list_btn.grid(row=0, column=2, sticky="e")
+
+        list_wrap = tk.Frame(sc, bg=p["bg_panel"])
+        list_wrap.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 6))
+        list_wrap.columnconfigure(0, weight=1)
+        list_wrap.rowconfigure(1, weight=1)
+        self._idle_list_wrap = list_wrap
+
+        lhdr = tk.Frame(list_wrap, bg=p["bg_panel"])
+        lhdr.grid(row=0, column=0, sticky="ew", padx=10, pady=(2, 4))
+        lhdr.columnconfigure(0, weight=1)
+        self._idle_lhdr = lhdr
+        self._idle_col_lbls = [
+            tk.Label(lhdr, text="Video", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9, "bold"), anchor="w"),
+            tk.Label(lhdr, text="Duration", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9, "bold"), width=10),
+            tk.Label(lhdr, text="Status", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9, "bold"), width=12, anchor="w"),
+        ]
+        self._idle_col_lbls[0].grid(row=0, column=0, sticky="ew", padx=(4, 0))
+        self._idle_col_lbls[1].grid(row=0, column=1)
+        self._idle_col_lbls[2].grid(row=0, column=2, sticky="w")
+
+        self._idle_scroll = ScrollableFrame(list_wrap, bg_key="bg_panel")
+        self._idle_scroll.grid(row=1, column=0, sticky="nsew")
+
+        bot_links = tk.Frame(sc, bg=p["bg_panel"])
+        bot_links.grid(row=3, column=0, sticky="ew", padx=16, pady=(6, 12))
+        self._bot_links = bot_links
+        self._lnk_folder = StudioButton(bot_links, text="Folder status", variant="link", icon="folder", icon_size=13, font=("Segoe UI", 9), padx=2, command=lambda: self._switch_tab("tracker"))
+        self._lnk_folder.pack(side="left")
+        self._lnk_sep1 = tk.Label(bot_links, text="  |  ", bg=p["bg_panel"], fg=p["fg_dim"])
+        self._lnk_sep1.pack(side="left")
+        self._lnk_retry = StudioButton(bot_links, text="Retry failed only", variant="link", icon="refresh", icon_size=13, font=("Segoe UI", 9), padx=2, command=self._retry_failed_videos)
+        self._lnk_retry.pack(side="left")
+        self._lnk_gallery = StudioButton(bot_links, text="Review Gallery", variant="link", icon="image", icon_size=13, font=("Segoe UI", 9), padx=2, command=self._open_gallery)
+        self._lnk_sheet = StudioButton(bot_links, text="Contact sheet", variant="link", icon="eye", icon_size=13, font=("Segoe UI", 9), padx=2, command=self._open_contact_sheet)
+
+        # ---- Right Card: Extraction settings ----
+        ec = StudioCard(body)
+        ec.grid(row=0, column=1, sticky="nsew")
+        ec.columnconfigure(0, weight=1)
+        ec.rowconfigure(0, weight=1)
+        self._set_card = ec
+
+        self._set_scroll = ScrollableFrame(ec, bg_key="bg_panel")
+        self._set_scroll.grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
+        sf = self._set_scroll.inner
+        sf.columnconfigure(1, weight=1)
+        self._sf = sf
+
+        pad_x = 16
+        hdr_s = tk.Frame(sf, bg=p["bg_panel"])
+        hdr_s.grid(row=0, column=0, columnspan=2, sticky="ew", padx=pad_x, pady=(14, 12))
+        self._hdr_s = hdr_s
+        self._set_icon = tk.Label(hdr_s, bg=p["bg_panel"], image=get_icon("sliders", 17, p["fg_text"], master=self.root))
+        self._set_icon.pack(side="left", padx=(0, 8))
+        self._set_title = tk.Label(hdr_s, text="Extraction settings", bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 12, "bold"))
+        self._set_title.pack(side="left")
+
+        self._lbl_pm = tk.Label(sf, text="Photography mode", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9), anchor="w")
+        self._lbl_pm.grid(row=1, column=0, sticky="w", padx=(pad_x, 8), pady=6)
+        self._mode_cb = ttk.Combobox(sf, textvariable=self._mode_disp_var, values=list(_MODE_DISPLAY_TO_VAL.keys()), state="readonly")
+        self._mode_cb.grid(row=1, column=1, sticky="ew", padx=(0, pad_x), pady=6)
+        self._mode_cb.bind("<<ComboboxSelected>>", self._on_mode_disp_change)
+
+        self._lbl_an = tk.Label(sf, text="Analysis", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9), anchor="w")
+        self._lbl_an.grid(row=2, column=0, sticky="w", padx=(pad_x, 8), pady=6)
+        self._analysis_seg = SegmentedControl(sf, [("Full scan", "full"), ("Fast scan", "fast")], self._analysis_var, padx=10, pady=5)
+        self._analysis_seg.grid(row=2, column=1, sticky="ew", padx=(0, pad_x), pady=6)
+
+        row3 = tk.Frame(sf, bg=p["bg_panel"])
+        row3.grid(row=3, column=0, columnspan=2, sticky="ew", padx=pad_x, pady=6)
+        row3.columnconfigure(1, weight=1)
+        row3.columnconfigure(3, weight=1)
+        self._row3 = row3
+        self._lbl_ppv = tk.Label(row3, text="Photos per video", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._lbl_ppv.grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Spinbox(row3, from_=1, to=50, textvariable=self._count_var, width=6).grid(row=0, column=1, sticky="ew", padx=(0, 14))
+        self._lbl_mg = tk.Label(row3, text="Min. gap", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._lbl_mg.grid(row=0, column=2, sticky="w", padx=(0, 8))
+        ttk.Spinbox(row3, from_=0.2, to=10.0, increment=0.1, textvariable=self._min_sep_var, width=6).grid(row=0, column=3, sticky="ew")
+
+        self._set_sep1 = tk.Frame(sf, height=1, bg=p["border"])
+        self._set_sep1.grid(row=4, column=0, columnspan=2, sticky="ew", padx=pad_x, pady=12)
+
+        self._exp_title = tk.Label(sf, text="Export", bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 11, "bold"), anchor="w")
+        self._exp_title.grid(row=5, column=0, columnspan=2, sticky="w", padx=pad_x, pady=(0, 8))
+
+        self._lbl_res = tk.Label(sf, text="Resolution", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._lbl_res.grid(row=6, column=0, sticky="w", padx=(pad_x, 8), pady=6)
+        self._res_cb = ttk.Combobox(sf, textvariable=self._res_disp_var, values=list(_RES_DISPLAY_TO_VAL.keys()), state="readonly")
+        self._res_cb.grid(row=6, column=1, sticky="ew", padx=(0, pad_x), pady=6)
+        self._res_cb.bind("<<ComboboxSelected>>", self._on_res_disp_change)
+
+        self._lbl_ori = tk.Label(sf, text="Orientation", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._lbl_ori.grid(row=7, column=0, sticky="w", padx=(pad_x, 8), pady=6)
+        self._orient_seg = SegmentedControl(
+            sf,
+            [("Landscape", ORIENT_LANDSCAPE), ("Portrait", ORIENT_PORTRAIT), ("Both", ORIENT_BOTH)],
+            self._orient_var,
+            padx=6,
+            pady=5,
+            font=("Segoe UI", 8, "bold"),
         )
+        self._orient_seg.grid(row=7, column=1, sticky="ew", padx=(0, pad_x), pady=6)
 
-        self._listbox = tk.Listbox(
-            src_box,
-            bg=p["bg_tile"],
-            fg=p["fg_text"],
-            selectbackground=p["accent"],
-            selectforeground="#ffffff",
-            highlightthickness=1,
-            highlightbackground=p["border"],
-            borderwidth=0,
-            font=("Consolas", 9),
-            height=6,
-        )
-        self._listbox.grid(row=1, column=0, sticky="nsew")
-        lsb = ttk.Scrollbar(src_box, orient="vertical", command=self._listbox.yview)
-        lsb.grid(row=1, column=1, sticky="ns")
-        self._listbox.configure(yscrollcommand=lsb.set)
+        row8 = tk.Frame(sf, bg=p["bg_panel"])
+        row8.grid(row=8, column=0, columnspan=2, sticky="ew", padx=pad_x, pady=6)
+        row8.columnconfigure(1, weight=1)
+        row8.columnconfigure(3, weight=1)
+        self._row8 = row8
+        self._lbl_fmt = tk.Label(row8, text="Format", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._lbl_fmt.grid(row=0, column=0, sticky="w", padx=(0, 8))
+        fmt_cb = ttk.Combobox(row8, textvariable=self._format_disp_var, values=["JPEG", "PNG"], state="readonly", width=8)
+        fmt_cb.grid(row=0, column=1, sticky="ew", padx=(0, 14))
+        fmt_cb.bind("<<ComboboxSelected>>", lambda _e: self._format_var.set(self._format_disp_var.get().lower()))
+        self._lbl_q = tk.Label(row8, text="Quality", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._lbl_q.grid(row=0, column=2, sticky="w", padx=(0, 8))
+        ttk.Spinbox(row8, from_=98, to=100, textvariable=self._jpeg_quality_var, width=5).grid(row=0, column=3, sticky="ew")
 
-        # 2. Settings & Output Folder
-        cfg_box = ttk.LabelFrame(body, text=" 2. Extraction Settings & Automatic Export Folder ", padding=10)
-        cfg_box.grid(row=1, column=0, sticky="ew", pady=(0, 8))
-        cfg_box.columnconfigure(1, weight=1)
+        # Collapsible Advanced settings (ROI, weights, subtle sharpen, custom WxH, alternatives)
+        self._adv_btn = StudioButton(sf, text="Advanced settings", variant="ghost", icon="chevron_right", icon_size=13, font=("Segoe UI", 9, "bold"), padx=4, pady=4, command=self._toggle_advanced)
+        self._adv_btn.grid(row=9, column=0, columnspan=2, sticky="w", padx=pad_x - 4, pady=(8, 4))
 
-        ttk.Label(cfg_box, text="Output Folder:", style="Panel.TLabel").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 8))
-        ttk.Entry(cfg_box, textvariable=self._output_var).grid(row=0, column=1, columnspan=4, sticky="ew", pady=3)
-        ttk.Button(cfg_box, text="Select Output Folder", command=self._choose_output).grid(row=0, column=5, padx=(8, 0), pady=3)
+        self._adv_frame = tk.Frame(sf, bg=p["bg_tile"], highlightbackground=p["border"], highlightthickness=1)
+        self._adv_frame.columnconfigure(1, weight=1)
+        ttk.Checkbutton(self._adv_frame, text="Subtle optical sharpening", variable=self._subtle_sharpen_var).grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(8, 4))
+        tk.Label(self._adv_frame, text="Alternative frames:", bg=p["bg_tile"], fg=p["fg_muted"], font=("Segoe UI", 8)).grid(row=1, column=0, sticky="w", padx=10, pady=3)
+        ttk.Spinbox(self._adv_frame, from_=0, to=20, textvariable=self._alt_count_var, width=6).grid(row=1, column=1, sticky="w", padx=6, pady=3)
+        tk.Label(self._adv_frame, text="Custom W × H:", bg=p["bg_tile"], fg=p["fg_muted"], font=("Segoe UI", 8)).grid(row=2, column=0, sticky="w", padx=10, pady=3)
+        cwh = tk.Frame(self._adv_frame, bg=p["bg_tile"])
+        cwh.grid(row=2, column=1, sticky="w", padx=6, pady=3)
+        ttk.Spinbox(cwh, from_=320, to=7680, textvariable=self._custom_w_var, width=6).pack(side="left", padx=(0, 4))
+        ttk.Spinbox(cwh, from_=240, to=7680, textvariable=self._custom_h_var, width=6).pack(side="left")
+        arow = tk.Frame(self._adv_frame, bg=p["bg_tile"])
+        arow.grid(row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 8))
+        StudioButton(arow, text="Manual ROI", pady=4, padx=10, font=("Segoe UI", 8, "bold"), command=self._open_roi).pack(side="left", padx=(0, 6))
+        StudioButton(arow, text="Custom Weights", pady=4, padx=10, font=("Segoe UI", 8, "bold"), command=self._open_weights).pack(side="left")
+        tk.Label(arow, textvariable=self._roi_status_var, bg=p["bg_tile"], fg=p["fg_dim"], font=("Segoe UI", 8)).pack(side="left", padx=(8, 0))
 
-        ttk.Label(cfg_box, text="Photography Mode:", style="Panel.TLabel").grid(row=1, column=0, sticky="w", pady=4, padx=(0, 8))
-        mode_cb = ttk.Combobox(cfg_box, textvariable=self._mode_var, values=PHOTOGRAPHY_MODES, state="readonly", width=26)
-        mode_cb.grid(row=1, column=1, sticky="w", pady=4)
-        mode_cb.bind("<<ComboboxSelected>>", self._on_mode_change)
+        self._set_sep2 = tk.Frame(sf, height=1, bg=p["border"])
+        self._set_sep2.grid(row=11, column=0, columnspan=2, sticky="ew", padx=pad_x, pady=10)
 
-        ttk.Label(cfg_box, text="Best Photos / Video:", style="Panel.TLabel").grid(row=1, column=2, sticky="e", padx=(14, 6))
-        ttk.Spinbox(cfg_box, from_=1, to=50, textvariable=self._num_best_var, width=5).grid(row=1, column=3, sticky="w")
+        self._lbl_out = tk.Label(sf, text="Output folder", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._lbl_out.grid(row=12, column=0, columnspan=2, sticky="w", padx=pad_x, pady=(0, 4))
+        out_r = tk.Frame(sf, bg=p["bg_panel"])
+        out_r.grid(row=13, column=0, columnspan=2, sticky="ew", padx=pad_x, pady=(0, 14))
+        out_r.columnconfigure(0, weight=1)
+        self._out_r = out_r
+        ttk.Entry(out_r, textvariable=self._output_var).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self._browse_out_btn = StudioButton(out_r, icon="folder", icon_size=14, padx=8, pady=5, command=self._select_output)
+        self._browse_out_btn.grid(row=0, column=1)
 
-        ttk.Label(cfg_box, text="Min Time Gap (s):", style="Panel.TLabel").grid(row=1, column=4, sticky="e", padx=(14, 6))
-        ttk.Spinbox(cfg_box, from_=0.0, to=30.0, increment=0.5, textvariable=self._min_sep_var, width=5).grid(row=1, column=5, sticky="w")
+        # ---- Bottom Batch progress card ----
+        pc = StudioCard(root_f)
+        pc.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 10))
+        pc.columnconfigure(0, weight=1)
+        self._idle_prog_card = pc
 
-        ttk.Label(cfg_box, text="Analysis Mode:", style="Panel.TLabel").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 8))
-        scan_frm = ttk.Frame(cfg_box, style="Panel.TFrame")
-        scan_frm.grid(row=2, column=1, sticky="w")
-        ttk.Radiobutton(scan_frm, text="Full (Every Frame)", variable=self._analysis_var, value="full").pack(side="left", padx=(0, 8))
-        ttk.Radiobutton(scan_frm, text="Fast Scan", variable=self._analysis_var, value="fast").pack(side="left")
+        ptop = tk.Frame(pc, bg=p["bg_panel"])
+        ptop.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
+        self._idle_ptop = ptop
+        self._idle_bp_title = tk.Label(ptop, text="Batch progress", bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 11, "bold"))
+        self._idle_bp_title.pack(side="left")
+        self._idle_det_btn = StudioButton(ptop, text="Show details", variant="link", icon_right="chevron_right", icon_size=13, font=("Segoe UI", 9), padx=2, command=self._toggle_alt_stats)
+        self._idle_det_btn.pack(side="right")
 
-        ttk.Label(cfg_box, text="Format:", style="Panel.TLabel").grid(row=2, column=2, sticky="e", padx=(14, 6))
-        fmt_cb = ttk.Combobox(cfg_box, textvariable=self._format_var, values=("jpeg", "png"), state="readonly", width=6)
-        fmt_cb.grid(row=2, column=3, sticky="w")
+        psub = tk.Frame(pc, bg=p["bg_panel"])
+        psub.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
+        self._idle_psub = psub
+        self._idle_status_lbl = tk.Label(psub, textvariable=self._idle_status_var, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._idle_status_lbl.pack(side="left")
+        self._idle_cnt_lbl = tk.Label(psub, textvariable=self._idle_progress_right_var, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._idle_cnt_lbl.pack(side="right")
 
-        ttk.Label(cfg_box, text="JPEG Quality:", style="Panel.TLabel").grid(row=2, column=4, sticky="e", padx=(14, 6))
-        ttk.Spinbox(cfg_box, from_=98, to=100, textvariable=self._jpeg_q_var, width=5).grid(row=2, column=5, sticky="w")
+        self._idle_bar = RoundedProgressBar(pc, height=8)
+        self._idle_bar.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 12))
 
-        ttk.Label(cfg_box, text="Output Resolution:", style="Panel.TLabel").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 8))
-        res_cb = ttk.Combobox(
-            cfg_box,
-            textvariable=self._res_mode_var,
-            values=OUTPUT_RESOLUTION_MODES,
-            state="readonly",
-            width=28,
-        )
-        res_cb.grid(row=3, column=1, sticky="w", pady=4)
-        res_cb.bind("<<ComboboxSelected>>", self._on_res_mode_change)
+        self._render_idle_video_list()
+        return root_f
 
-        custom_frm = ttk.Frame(cfg_box, style="Panel.TFrame")
-        custom_frm.grid(row=3, column=2, columnspan=2, sticky="w", padx=(14, 0))
-        ttk.Label(custom_frm, text="W:", style="Panel.TLabel").pack(side="left", padx=(0, 2))
-        self._custom_w_spin = ttk.Spinbox(custom_frm, from_=64, to=15360, increment=16, textvariable=self._custom_w_var, width=6, state="disabled")
-        self._custom_w_spin.pack(side="left", padx=(0, 6))
-        ttk.Label(custom_frm, text="H:", style="Panel.TLabel").pack(side="left", padx=(0, 2))
-        self._custom_h_spin = ttk.Spinbox(custom_frm, from_=64, to=15360, increment=16, textvariable=self._custom_h_var, width=6, state="disabled")
-        self._custom_h_spin.pack(side="left")
+    # ------------------------------------------------------------------
+    # Screen 6 — Active Processing (06-Active-Processing.png)
+    # ------------------------------------------------------------------
+    def _build_extractor_active(self, parent: tk.Misc) -> tk.Frame:
+        p = self._palette
+        root_f = tk.Frame(parent, bg=p["bg_root"])
+        root_f.columnconfigure(0, weight=1)
+        root_f.rowconfigure(2, weight=1)
+        self._act_root = root_f
 
-        self._sharpen_chk = ttk.Checkbutton(
-            cfg_box,
-            text="Subtle Sharpening",
-            variable=self._subtle_sharpen_var,
-        )
-        self._sharpen_chk.grid(row=3, column=4, columnspan=2, sticky="e", padx=(10, 0))
+        # Sub-header
+        sub = tk.Frame(root_f, bg=p["bg_root"])
+        sub.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 8))
+        sub.columnconfigure(2, weight=1)
+        self._act_sub = sub
+        self._act_title = tk.Label(sub, text="Processing videos", bg=p["bg_root"], fg=p["fg_text"], font=("Segoe UI", 15, "bold"))
+        self._act_title.grid(row=0, column=0, padx=(0, 12))
+        self._act_status_lbl = tk.Label(sub, textvariable=self._active_status_badge_var, bg=p["bg_root"], fg=p["accent_bright"], font=("Segoe UI", 10, "bold"))
+        self._act_status_lbl.grid(row=0, column=1, sticky="w")
+        self._act_crumb_wrap = tk.Frame(sub, bg=p["bg_root"])
+        self._act_crumb_wrap.grid(row=0, column=3, sticky="e")
+        self._act_crumb_icon = tk.Label(self._act_crumb_wrap, bg=p["bg_root"], image=get_icon("folder", 14, p["fg_muted"], master=self.root))
+        self._act_crumb_icon.pack(side="left", padx=(0, 6))
+        self._act_crumb_lbl = tk.Label(self._act_crumb_wrap, textvariable=self._src_crumb_var, bg=p["bg_root"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._act_crumb_lbl.pack(side="left")
 
-        ttk.Label(cfg_box, text="Export Orientation:", style="Panel.TLabel").grid(row=4, column=0, sticky="w", pady=4, padx=(0, 8))
-        orient_cb = ttk.Combobox(
-            cfg_box,
-            textvariable=self._orientation_var,
-            values=EXPORT_ORIENTATION_MODES,
-            state="readonly",
-            width=28,
-        )
-        orient_cb.grid(row=4, column=1, sticky="w", pady=4)
+        # Always-visible drive-wait / alert banner (NEVER hidden inside Details!)
+        self._drive_banner = tk.Frame(root_f, bg="#3a2e12", highlightbackground=p["warning"], highlightthickness=1)
+        tk.Label(self._drive_banner, textvariable=self._drive_alert_var, bg="#3a2e12", fg=p["warning"], font=("Segoe UI", 9, "bold"), anchor="w").pack(side="left", padx=14, pady=8)
+        StudioButton(self._drive_banner, text="Skip video", pady=4, padx=10, command=self._drive_skip).pack(side="right", padx=(4, 12), pady=5)
+        StudioButton(self._drive_banner, text="Change source", pady=4, padx=10, command=self._drive_change_source).pack(side="right", padx=4, pady=5)
+        StudioButton(self._drive_banner, text="Retry now", variant="primary", pady=4, padx=10, command=self._drive_retry).pack(side="right", padx=4, pady=5)
 
-        ttk.Label(
-            cfg_box,
-            text="Landscape 3840×2160  •  Smart 2:3 Portrait 2160×3240  •  JPEG Q100 4:4:4",
-            style="Dim.TLabel",
-        ).grid(row=4, column=2, columnspan=4, sticky="w", padx=(14, 0))
+        # Top 2-column body
+        body = tk.Frame(root_f, bg=p["bg_root"])
+        body.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 10))
+        body.columnconfigure(0, weight=16, minsize=480)
+        body.columnconfigure(1, weight=11, minsize=340)
+        body.rowconfigure(0, weight=1)
+        self._act_body = body
 
-        ttk.Label(cfg_box, textvariable=self._mode_desc_var, style="Dim.TLabel").grid(row=5, column=0, columnspan=4, sticky="w", pady=(4, 0))
-        opt_frm = ttk.Frame(cfg_box, style="Panel.TFrame")
-        opt_frm.grid(row=5, column=4, columnspan=2, sticky="e", pady=(4, 0))
-        ttk.Button(opt_frm, text="Manual ROI", command=self._open_roi).pack(side="left", padx=(0, 4))
-        ttk.Button(opt_frm, text="Weights", command=self._open_weights).pack(side="left")
+        # Current video card
+        cv_card = StudioCard(body)
+        cv_card.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        cv_card.columnconfigure(0, weight=1)
+        cv_card.rowconfigure(1, weight=1)
+        self._cv_card = cv_card
 
-        ttk.Label(cfg_box, textvariable=self._roi_label_var, style="Dim.TLabel").grid(row=6, column=0, columnspan=6, sticky="w", pady=(2, 0))
+        cvh = tk.Frame(cv_card, bg=p["bg_panel"])
+        cvh.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 8))
+        self._cvh = cvh
+        self._cv_title = tk.Label(cvh, text="Current video", bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 12, "bold"))
+        self._cv_title.pack(side="left")
+        self._cv_cnt_lbl = tk.Label(cvh, textvariable=self._active_vid_count_var, bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 10, "bold"))
+        self._cv_cnt_lbl.pack(side="right")
 
-        # 3. Controls & Progress
-        prog_box = ttk.LabelFrame(body, text=" 3. Processing & Automatic Export Progress ", padding=10)
-        prog_box.grid(row=2, column=0, sticky="ew")
-        prog_box.columnconfigure(0, weight=1)
+        self._active_canvas = tk.Canvas(cv_card, bg=p["canvas_bg"], highlightthickness=0, bd=0)
+        self._active_canvas.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 10))
+        self._active_canvas.bind("<Configure>", lambda _e: self._render_active_preview())
 
-        ctrl = ttk.Frame(prog_box, style="Panel.TFrame")
-        ctrl.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        self._start_btn = ttk.Button(ctrl, text="Start Processing", style="Accent.TButton", command=self._start)
-        self._start_btn.pack(side="left", padx=(0, 8))
-        self._pause_btn = ttk.Button(ctrl, text="Pause", command=self._toggle_pause, state="disabled")
-        self._pause_btn.pack(side="left", padx=(0, 6))
-        self._cancel_btn = ttk.Button(ctrl, text="Cancel", style="Danger.TButton", command=self._cancel, state="disabled")
-        self._cancel_btn.pack(side="left")
+        cvm = tk.Frame(cv_card, bg=p["bg_panel"])
+        cvm.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 4))
+        self._cvm = cvm
+        self._cv_name_lbl = tk.Label(cvm, textvariable=self._active_vid_name_var, bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 12, "bold"))
+        self._cv_name_lbl.pack(side="left")
+        self._cv_pct_lbl = tk.Label(cvm, textvariable=self._active_vid_pct_var, bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 12, "bold"))
+        self._cv_pct_lbl.pack(side="right")
 
-        ttk.Button(ctrl, text="Open Output Folder", command=self._open_output_folder).pack(side="right", padx=(4, 0))
-        self._gallery_btn = ttk.Button(ctrl, text="Open Review Gallery", command=self._open_gallery, state="disabled")
-        self._gallery_btn.pack(side="right", padx=(4, 0))
-        self._html_btn = ttk.Button(ctrl, text="Open Contact Sheet", command=self._open_contact_sheet, state="disabled")
-        self._html_btn.pack(side="right", padx=(4, 0))
-        self._retry_failed_btn = ttk.Button(ctrl, text="Retry Failed Videos", style="Danger.TButton", command=self._retry_last_failed)
+        self._vid_bar = RoundedProgressBar(cv_card, height=10)
+        self._vid_bar.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 6))
 
-        # Non-blocking Drive Disconnection Warning Banner (hidden unless waiting for drive)
-        self._drive_banner = tk.Frame(prog_box, bg="#3b2608", highlightbackground=WARNING, highlightthickness=1, padx=8, pady=6)
-        tk.Label(
-            self._drive_banner,
-            textvariable=self._drive_warn_var,
-            bg="#3b2608",
-            fg="#fde68a",
-            font=("Segoe UI", 9, "bold"),
-            justify="left",
-            wraplength=680,
-        ).pack(side="left", fill="x", expand=True)
-        ttk.Button(self._drive_banner, text="Cancel", style="Danger.TButton", command=self._drive_wait_ctrl.request_cancel).pack(side="right", padx=(4, 0))
-        ttk.Button(self._drive_banner, text="Skip Video", command=self._drive_wait_ctrl.request_skip).pack(side="right", padx=(4, 0))
-        ttk.Button(self._drive_banner, text="Change Source", command=self._change_source_location).pack(side="right", padx=(4, 0))
-        ttk.Button(self._drive_banner, text="Retry Now", style="Accent.TButton", command=self._drive_wait_ctrl.request_retry).pack(side="right", padx=(4, 0))
+        cvf = tk.Frame(cv_card, bg=p["bg_panel"])
+        cvf.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self._cvf = cvf
+        self._cv_frames_lbl = tk.Label(cvf, textvariable=self._active_vid_frames_var, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._cv_frames_lbl.pack(side="left")
+        self._cv_mode_lbl = tk.Label(cvf, textvariable=self._active_vid_mode_var, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._cv_mode_lbl.pack(side="right")
 
-        self._progress = ttk.Progressbar(prog_box, mode="determinate", maximum=100.0)
-        self._progress.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        # Processing queue card
+        pq_card = StudioCard(body)
+        pq_card.grid(row=0, column=1, sticky="nsew")
+        pq_card.columnconfigure(0, weight=1)
+        pq_card.rowconfigure(1, weight=1)
+        self._pq_card = pq_card
 
-        # Drive banner occupies dedicated row 2 (hidden via grid_remove until needed)
-        self._drive_banner.grid(row=2, column=0, sticky="ew", pady=(0, 6))
-        self._drive_banner.grid_remove()
+        pqh = tk.Frame(pq_card, bg=p["bg_panel"])
+        pqh.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 8))
+        self._pqh = pqh
+        self._pq_title = tk.Label(pqh, text="Processing queue", bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 12, "bold"))
+        self._pq_title.pack(side="left")
+        self._pq_cnt_lbl = tk.Label(pqh, textvariable=self._src_count_var, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._pq_cnt_lbl.pack(side="right")
 
-        ttk.Label(prog_box, textvariable=self._status_var, style="Panel.TLabel").grid(row=3, column=0, sticky="w", pady=(0, 8))
+        self._pq_scroll = ScrollableFrame(pq_card, bg_key="bg_panel")
+        self._pq_scroll.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 6))
 
-        # Live Auto Detection & Scene Strip (Phase 8)
-        auto_strip = ttk.Frame(prog_box, style="Panel.TFrame")
-        auto_strip.grid(row=4, column=0, sticky="ew", pady=(0, 6))
-        for col in range(6):
-            auto_strip.columnconfigure(col, weight=1, uniform="auto_col")
-        self._make_stat(auto_strip, 0, 0, "Selected Mode", self._selected_mode_var)
-        self._make_stat(auto_strip, 0, 1, "Detected Mode", self._detected_mode_var)
-        self._make_stat(auto_strip, 0, 2, "Primary Subjects", self._primary_subjects_var)
-        self._make_stat(auto_strip, 0, 3, "Confidence", self._confidence_var)
-        self._make_stat(auto_strip, 0, 4, "Current Scene", self._scene_num_var)
-        self._make_stat(auto_strip, 0, 5, "Current Video Progress", self._video_prog_pct_var)
+        self._pq_sep = tk.Frame(pq_card, height=1, bg=p["border"])
+        self._pq_sep.grid(row=2, column=0, sticky="ew", padx=16, pady=(4, 8))
 
-        ttk.Separator(prog_box, orient="horizontal").grid(row=5, column=0, sticky="ew", pady=(0, 6))
+        pq_stats = tk.Frame(pq_card, bg=p["bg_panel"])
+        pq_stats.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 12))
+        pq_stats.columnconfigure(0, weight=1)
+        pq_stats.columnconfigure(2, weight=1)
+        self._pq_stats = pq_stats
+        s0 = tk.Frame(pq_stats, bg=p["bg_panel"])
+        s0.grid(row=0, column=0, sticky="w")
+        self._pq_s0 = s0
+        self._pq_best_lbl = tk.Label(s0, text="Best photos", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._pq_best_lbl.pack(anchor="w")
+        self._pq_best_val = tk.Label(s0, textvariable=self._active_best_tot_var, bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 15, "bold"))
+        self._pq_best_val.pack(anchor="w")
+        self._pq_vsep = tk.Frame(pq_stats, width=1, height=34, bg=p["border"])
+        self._pq_vsep.grid(row=0, column=1, padx=16)
+        s1 = tk.Frame(pq_stats, bg=p["bg_panel"])
+        s1.grid(row=0, column=2, sticky="w")
+        self._pq_s1 = s1
+        self._pq_lp_lbl = tk.Label(s1, text="Landscape / Portrait", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._pq_lp_lbl.pack(anchor="w")
+        self._pq_lp_val = tk.Label(s1, textvariable=self._active_lp_var, bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 15, "bold"))
+        self._pq_lp_val.pack(anchor="w")
 
-        # Complete Time, Queue & Best_Photos Dashboard (Phases 9 & 10)
-        stats = ttk.Frame(prog_box, style="Panel.TFrame")
-        stats.grid(row=6, column=0, sticky="ew")
-        for col in range(4):
-            stats.columnconfigure(col, weight=1, uniform="stat_col")
+        # Bottom Batch Progress + 5-col KPI strip
+        bp = StudioCard(root_f)
+        bp.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 10))
+        bp.columnconfigure(0, weight=1)
+        self._act_bp_card = bp
 
-        # Row 0: Start, Active Elapsed, Paused, Sleep/Hibernate
-        self._make_stat(stats, 0, 0, "Processing Started At", self._started_at_var)
-        self._make_stat(stats, 0, 1, self._elapsed_label_var, self._elapsed_var)
-        self._make_stat(stats, 0, 2, "Paused / Sleep / Drive Wait", self._paused_dur_var)
-        self._make_stat(stats, 0, 3, "Est. Remaining Time", self._eta_var)
+        bph = tk.Frame(bp, bg=p["bg_panel"])
+        bph.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 6))
+        self._act_bph = bph
+        self._act_bp_title = tk.Label(bph, text="Batch progress", bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 12, "bold"))
+        self._act_bp_title.pack(side="left")
+        self._act_bp_pct = tk.Label(bph, textvariable=self._active_batch_pct_var, bg=p["bg_panel"], fg=p["accent_bright"], font=("Segoe UI", 12, "bold"))
+        self._act_bp_pct.pack(side="left", padx=(10, 0))
+        self._act_det_btn = StudioButton(bph, text="Show details", variant="link", icon_right="chevron_right", icon_size=13, font=("Segoe UI", 9), padx=2, command=self._toggle_active_details)
+        self._act_det_btn.pack(side="right")
 
-        # Row 1: Est. Completion, Actual Finished At, Queue vs Success, Batch Status
-        self._make_stat(stats, 1, 0, "Est. Completion Time", self._completion_clock_var)
-        self._make_stat(stats, 1, 1, "Actual Finished At", self._finished_at_var)
-        self._make_stat(stats, 1, 2, "Queue Progress / Success %", self._progress_pct_var)
-        self._make_stat(stats, 1, 3, "Batch Status", self._batch_status_var)
+        self._act_batch_bar = RoundedProgressBar(bp, height=10)
+        self._act_batch_bar.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 10))
 
-        # Row 2: Video Queue Stats
-        self._make_stat(stats, 2, 0, "Current Video", self._cur_video_var)
-        self._make_stat(stats, 2, 1, "Videos Completed / Total", self._videos_progress_var)
-        self._make_stat(stats, 2, 2, "Remaining Videos", self._remaining_videos_var)
-        self._make_stat(stats, 2, 3, "Failed / Skipped Videos", self._failed_skipped_var)
+        self._act_details_drawer = tk.Frame(bp, bg=p["bg_tile"], highlightbackground=p["border"], highlightthickness=1)
+        self._act_details_lbl = tk.Label(self._act_details_drawer, textvariable=self._active_details_txt_var, bg=p["bg_tile"], fg=p["fg_muted"], font=("Segoe UI", 9), justify="left", anchor="w")
+        self._act_details_lbl.pack(fill="x", padx=14, pady=8)
 
-        # Row 3: Throughput & Primary Best_Photos Counters (Phase 10)
-        self._make_stat(stats, 3, 0, "Processing Speed", self._speed_var)
-        self._make_stat(stats, 3, 1, "Total Frames Analysed", self._frames_var)
-        self._make_stat(stats, 3, 2, "Best Landscape / Portrait", self._landscape_exported_var)
-        self._make_stat(stats, 3, 3, "Total Best Photos", self._best_total_var)
+        kpi = tk.Frame(bp, bg=p["bg_panel"])
+        kpi.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self._act_kpi = kpi
+        self._act_kpi_seps: list[tk.Frame] = []
+        self._act_kpi_lbls: list[tuple[tk.Frame, tk.Label, tk.Label]] = []
+        for idx, (label, var) in enumerate((
+            ("Videos completed", self._active_completed_var),
+            ("Frames analyzed", self._active_frames_var),
+            ("Speed", self._active_fps_var),
+            ("Active time", self._active_time_var),
+            ("Est. remaining", self._active_eta_var),
+        )):
+            col = idx * 2
+            kpi.columnconfigure(col, weight=1)
+            box = tk.Frame(kpi, bg=p["bg_panel"])
+            box.grid(row=0, column=col, sticky="w", padx=(0 if idx == 0 else 8, 8))
+            tl = tk.Label(box, text=label, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+            tl.pack(anchor="w")
+            vl = tk.Label(box, textvariable=var, bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 14, "bold"))
+            vl.pack(anchor="w")
+            self._act_kpi_lbls.append((box, tl, vl))
+            if idx < 4:
+                sep = tk.Frame(kpi, width=1, height=34, bg=p["border"])
+                sep.grid(row=0, column=col + 1, sticky="ns", padx=8)
+                self._act_kpi_seps.append(sep)
 
-        # Expandable Secondary Statistics (Alternative_Frames + Grand Total)
-        alt_toggle_row = ttk.Frame(prog_box, style="Panel.TFrame")
-        alt_toggle_row.grid(row=7, column=0, sticky="ew", pady=(4, 0))
-        self._alt_toggle_btn = ttk.Button(
-            alt_toggle_row,
-            text="▸ Show Alternative Frames & Grand Total Exports",
-            command=self._toggle_alt_stats,
-        )
-        self._alt_toggle_btn.pack(side="left")
+        return root_f
 
-        self._alt_stats_frame = ttk.Frame(prog_box, style="Panel.TFrame", padding=(0, 6, 0, 0))
-        self._alt_stats_frame.grid(row=8, column=0, sticky="ew")
-        for col in range(4):
-            self._alt_stats_frame.columnconfigure(col, weight=1, uniform="alt_col")
-        self._make_stat(self._alt_stats_frame, 0, 0, "Alternative Landscape", self._alt_landscape_var)
-        self._make_stat(self._alt_stats_frame, 0, 1, "Alternative Portrait", self._alt_portrait_var)
-        self._make_stat(self._alt_stats_frame, 0, 2, "Total Alternative Photos", self._alt_total_var)
-        self._make_stat(self._alt_stats_frame, 0, 3, "Grand Total Exported", self._grand_total_exported_var)
-        self._make_stat(self._alt_stats_frame, 1, 0, "Wall Clock Duration", self._wall_dur_var)
-        self._make_stat(self._alt_stats_frame, 1, 1, "Sleep / Hibernate Duration", self._sleep_dur_var)
-        self._make_stat(self._alt_stats_frame, 1, 2, "Drive Wait Duration", self._drive_wait_dur_var)
-        self._make_stat(self._alt_stats_frame, 1, 3, "Successful Completion %", self._success_pct_var)
-        self._alt_stats_frame.grid_remove()
+    # ------------------------------------------------------------------
+    # Navigation & Persistent Footer Bar
+    # ------------------------------------------------------------------
+    def _switch_tab(self, tab: str) -> None:
+        self._current_tab = tab
+        # Hide all views without destroying them (preserves all state!)
+        for w in (
+            self._extractor_idle_view,
+            self._extractor_active_view,
+            self._gallery_view,
+            self._enhancer_window,
+            self._tracker_window,
+            self._history_window,
+        ):
+            if w is not None:
+                w.grid_remove()
 
-    def _toggle_alt_stats(self) -> None:
-        self._alt_stats_visible = not self._alt_stats_visible
-        if self._alt_stats_visible:
-            self._alt_stats_frame.grid()
-            self._alt_toggle_btn.configure(text="▾ Hide Alternative Frames & Grand Total Exports")
-        else:
-            self._alt_stats_frame.grid_remove()
-            self._alt_toggle_btn.configure(text="▸ Show Alternative Frames & Grand Total Exports")
+        if tab == "extractor":
+            target = (
+                self._gallery_view
+                if self._extractor_subview == "gallery"
+                else (self._extractor_active_view if self._extractor_subview == "active" else self._extractor_idle_view)
+            )
+            target.grid(row=0, column=0, sticky="nsew")
+        elif tab == "enhancer" and self._enhancer_window is not None:
+            self._enhancer_window.grid(row=0, column=0, sticky="nsew")
+        elif tab == "tracker" and self._tracker_window is not None:
+            self._tracker_window.set_source_paths(self._video_paths, batch_id=self._active_batch_id, active_video_path=self._active_video_path)
+            self._tracker_window.grid(row=0, column=0, sticky="nsew")
+        elif tab == "history" and self._history_window is not None:
+            self._history_window.refresh_all()
+            self._history_window.grid(row=0, column=0, sticky="nsew")
+
+        self._refresh_nav_styles()
+        self._refresh_footer()
+
+    def _refresh_nav_styles(self) -> None:
+        p = self._palette
+        for key, (tf, ic_lbl, tx_lbl, bar, icon_name) in self._nav_tabs.items():
+            active = key == self._current_tab
+            fg = p["accent_fg"] if active else p["fg_muted"]
+            ic = get_icon(icon_name, 16, fg, master=self.root)
+            ic_lbl.configure(image=ic, bg=p["bg_header"])
+            ic_lbl._img_ref = ic  # type: ignore[attr-defined]
+            tx_lbl.configure(fg=fg, bg=p["bg_header"])
+            bar.configure(bg=p["accent_bright"] if active else p["bg_header"])
+
+    def _refresh_footer(self) -> None:
+        if not hasattr(self, "_footer_actions"):
+            return
+        for ch in self._footer_actions.winfo_children():
+            ch.destroy()
+        c = self._footer_actions
+        if self._current_tab == "extractor":
+            if self._extractor_subview == "gallery":
+                self._gallery_view.build_footer_buttons(c)
+            elif self._extractor_subview == "active":
+                StudioButton(c, text="Open output folder", icon="folder", pady=7, padx=14, command=self._open_output_folder).pack(side="left", padx=(0, 8))
+                if self._is_running:
+                    StudioButton(c, text="Cancel", variant="danger", pady=7, padx=14, command=self._cancel_processing).pack(side="left", padx=(0, 8))
+                    StudioButton(
+                        c,
+                        text="Resume" if self._is_paused else "Pause",
+                        variant="primary",
+                        icon="play" if self._is_paused else "pause",
+                        pady=7,
+                        padx=18,
+                        command=self._toggle_pause,
+                    ).pack(side="left")
+                else:
+                    if self._last_failed_count > 0:
+                        StudioButton(c, text=f"Retry {self._last_failed_count} failed", variant="danger", icon="refresh", pady=7, padx=14, command=self._retry_failed_videos).pack(side="left", padx=(0, 8))
+                    if self._all_candidates:
+                        StudioButton(c, text="Open Review Gallery", icon="image", pady=7, padx=14, command=self._open_gallery).pack(side="left", padx=(0, 8))
+                    if self._last_contact_sheet and self._last_contact_sheet.is_file():
+                        StudioButton(c, text="Contact sheet", icon="eye", pady=7, padx=14, command=self._open_contact_sheet).pack(side="left", padx=(0, 8))
+                    StudioButton(c, text="Back to Extractor", variant="primary", pady=7, padx=16, command=self._back_to_idle_extractor).pack(side="left")
+            else:
+                StudioButton(c, text="Open output folder", icon="folder", pady=7, padx=14, command=self._open_output_folder).pack(side="left", padx=(0, 8))
+                StudioButton(c, text="Start Processing", variant="primary", icon="play", pady=7, padx=18, command=self._start_processing).pack(side="left")
+        elif self._current_tab == "enhancer" and self._enhancer_window is not None:
+            self._enhancer_window.build_footer_buttons(c)
+        elif self._current_tab == "tracker" and self._tracker_window is not None:
+            self._tracker_window.build_footer_buttons(c)
+        elif self._current_tab == "history" and self._history_window is not None:
+            self._history_window.build_footer_buttons(c)
+
+    # ------------------------------------------------------------------
+    # Theme Switching (Live Across All 6 Screens)
+    # ------------------------------------------------------------------
+    def _show_theme_menu(self, _event=None) -> None:
+        m = tk.Menu(self.root, tearoff=0)
+        for name in THEME_NAMES:
+            m.add_command(label=("●  " if name == self._theme_var.get() else "    ") + name, command=lambda n=name: self._apply_theme_by_name(n))
+        m.tk_popup(self._theme_pill.winfo_rootx(), self._theme_pill.winfo_rooty() + self._theme_pill.winfo_height())
 
     def _on_theme_change(self, _event=None) -> None:
-        name = self._theme_var.get()
+        self._apply_theme_by_name(self._theme_var.get())
+
+    def _apply_theme_by_name(self, name: str) -> None:
+        self._theme_var.set(name)
+        self._active_theme = name
         save_theme_name(name)
         apply_dark_theme(self.root, theme_name=name)
         p = get_theme_palette(name)
-        if self._header_divider is not None:
-            self._header_divider.configure(bg=p["border"])
-        self._listbox.configure(
-            bg=p["bg_tile"],
-            fg=p["fg_text"],
-            selectbackground=p["accent"],
-            highlightbackground=p["border"],
-        )
-        for tile in self._kpi_tiles:
-            try:
-                tile.configure(bg=p["bg_tile"], highlightbackground=p["border"])
-            except Exception:
-                pass
-        for win in (self._enhancer_window, self._tracker_window, self._history_window):
-            if win is not None and win.winfo_exists():
-                if hasattr(win, "apply_theme"):
-                    win.apply_theme(p)
-                else:
-                    enable_dark_titlebar(win, caption_hex=p["bg_header"])
+        self._palette = p
+        enable_dark_titlebar(self.root, caption_hex=p["bg_header"])
 
-    def _make_stat(
-        self,
-        parent: ttk.Frame,
-        row: int,
-        col: int,
-        label: str | tk.StringVar,
-        var: tk.StringVar,
-    ) -> None:
-        p = get_theme_palette()
-        tile = tk.Frame(
-            parent,
-            bg=p["bg_tile"],
-            highlightbackground=p["border"],
-            highlightthickness=1,
-            bd=0,
-        )
-        tile.grid(row=row, column=col, sticky="ew", padx=(0, 8), pady=(0, 6))
-        self._kpi_tiles.append(tile)
-        inner = ttk.Frame(tile, style="Kpi.TFrame", padding=(9, 5))
-        inner.pack(fill="both", expand=True)
-        if isinstance(label, tk.StringVar):
-            ttk.Label(inner, textvariable=label, style="KpiLabel.TLabel").pack(anchor="w")
-        else:
-            ttk.Label(inner, text=label.upper(), style="KpiLabel.TLabel").pack(anchor="w")
-        ttk.Label(inner, textvariable=var, style="KpiVal.TLabel").pack(anchor="w", pady=(1, 0))
+        self._hdr.configure(bg=p["bg_header"])
+        self._brand.configure(bg=p["bg_header"])
+        self._bt.configure(bg=p["bg_header"])
+        self._logo_lbl.configure(bg=p["bg_header"], image=get_icon("brand_logo", 28, p["accent_bright"], master=self.root))
+        self._brand_name_lbl.configure(bg=p["bg_header"], fg=p["fg_text"])
+        self._brand_sub_lbl.configure(bg=p["bg_header"], fg=p["fg_muted"])
+        self._brand_sep.configure(bg=p["border"])
+        self._theme_sep.configure(bg=p["border"])
+        self._nav_frame.configure(bg=p["bg_header"])
+        self._theme_pill.configure(bg=p["bg_input"], highlightbackground=p["border"])
+        self._theme_icon.configure(bg=p["bg_input"], image=get_icon("palette", 15, p["fg_muted"], master=self.root))
+        self._theme_lbl.configure(bg=p["bg_input"], fg=p["fg_text"])
+        self._theme_chev.configure(bg=p["bg_input"], image=get_icon("chevron_down", 13, p["fg_muted"], master=self.root))
+        self._hdr_divider.configure(bg=p["border"])
+        self._ft_divider.configure(bg=p["border"])
+        self._content_host.configure(bg=p["bg_root"])
+        self._footer.configure(bg=p["bg_header"])
+        self._trust.configure(bg=p["bg_header"])
+        self._shield_icon.configure(bg=p["bg_header"], image=get_icon("shield_check", 16, p["fg_muted"], master=self.root))
+        self._trust_lbl.configure(bg=p["bg_header"], fg=p["fg_muted"])
+        self._footer_actions.configure(bg=p["bg_header"])
 
-    def _on_mode_change(self, _event) -> None:
-        mode = self._mode_var.get()
-        self._mode_desc_var.set(MODE_DESCRIPTIONS.get(mode, ""))
-        if not self._is_running:
-            self._selected_mode_var.set("Auto Detect" if mode == MODE_AUTO else mode)
-        if mode != "Manual":
-            self._custom_weights = dict(MODE_WEIGHTS.get(mode, MODE_WEIGHTS["Portrait"]))
+        # Re-theme Idle Extractor
+        self._idle_root.configure(bg=p["bg_root"])
+        self._idle_body.configure(bg=p["bg_root"])
+        for c in (self._src_card, self._set_card, self._idle_prog_card):
+            c.apply_theme(p)
+        for frm in (self._src_hdr, self._src_sub_row, self._idle_list_wrap, self._idle_lhdr, self._bot_links, self._sf, self._hdr_s, self._row3, self._row8, self._out_r, self._idle_ptop, self._idle_psub):
+            frm.configure(bg=p["bg_panel"])
+        self._src_title.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        self._src_cnt_lbl.configure(bg=p["bg_panel"], fg=p["fg_muted"])
+        self._src_crumb_icon.configure(bg=p["bg_panel"], image=get_icon("folder", 14, p["fg_muted"], master=self.root))
+        self._src_crumb_lbl.configure(bg=p["bg_panel"], fg=p["fg_muted"])
+        for lbl in self._idle_col_lbls:
+            lbl.configure(bg=p["bg_panel"], fg=p["fg_muted"])
+        self._lnk_sep1.configure(bg=p["bg_panel"], fg=p["fg_dim"])
+        self._set_icon.configure(bg=p["bg_panel"], image=get_icon("sliders", 17, p["fg_text"], master=self.root))
+        self._set_title.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        self._exp_title.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        for lbl in (self._lbl_pm, self._lbl_an, self._lbl_ppv, self._lbl_mg, self._lbl_res, self._lbl_ori, self._lbl_fmt, self._lbl_q, self._lbl_out, self._idle_status_lbl, self._idle_cnt_lbl):
+            lbl.configure(bg=p["bg_panel"], fg=p["fg_muted"])
+        self._idle_bp_title.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        for sep in (self._set_sep1, self._set_sep2):
+            sep.configure(bg=p["border"])
+        for btn in (self._add_folder_btn, self._add_videos_btn, self._clear_list_btn, self._lnk_folder, self._lnk_retry, self._lnk_gallery, self._lnk_sheet, self._adv_btn, self._browse_out_btn, self._idle_det_btn):
+            btn.apply_theme(p)
+        self._analysis_seg.apply_theme(p)
+        self._orient_seg.apply_theme(p)
+        self._idle_scroll.apply_theme(p)
+        self._set_scroll.apply_theme(p)
+        self._idle_bar.apply_theme(p)
+        self._render_idle_video_list()
 
-    def _on_res_mode_change(self, _event=None) -> None:
-        is_custom = self._res_mode_var.get() == RES_CUSTOM
-        state = "normal" if is_custom else "disabled"
-        self._custom_w_spin.configure(state=state)
-        self._custom_h_spin.configure(state=state)
+        # Re-theme Active Processing
+        self._act_root.configure(bg=p["bg_root"])
+        self._act_sub.configure(bg=p["bg_root"])
+        self._act_title.configure(bg=p["bg_root"], fg=p["fg_text"])
+        self._act_status_lbl.configure(bg=p["bg_root"], fg=p["accent_bright"])
+        self._act_crumb_wrap.configure(bg=p["bg_root"])
+        self._act_crumb_icon.configure(bg=p["bg_root"], image=get_icon("folder", 14, p["fg_muted"], master=self.root))
+        self._act_crumb_lbl.configure(bg=p["bg_root"], fg=p["fg_muted"])
+        self._act_body.configure(bg=p["bg_root"])
+        for c in (self._cv_card, self._pq_card, self._act_bp_card):
+            c.apply_theme(p)
+        for frm in (self._cvh, self._cvm, self._cvf, self._pqh, self._pq_stats, self._pq_s0, self._pq_s1, self._act_bph, self._act_kpi):
+            frm.configure(bg=p["bg_panel"])
+        self._cv_title.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        self._cv_cnt_lbl.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        self._cv_name_lbl.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        self._cv_pct_lbl.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        self._cv_frames_lbl.configure(bg=p["bg_panel"], fg=p["fg_muted"])
+        self._cv_mode_lbl.configure(bg=p["bg_panel"], fg=p["fg_muted"])
+        self._pq_title.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        self._pq_cnt_lbl.configure(bg=p["bg_panel"], fg=p["fg_muted"])
+        self._pq_best_lbl.configure(bg=p["bg_panel"], fg=p["fg_muted"])
+        self._pq_best_val.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        self._pq_lp_lbl.configure(bg=p["bg_panel"], fg=p["fg_muted"])
+        self._pq_lp_val.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        self._pq_sep.configure(bg=p["border"])
+        self._pq_vsep.configure(bg=p["border"])
+        self._act_bp_title.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        self._act_bp_pct.configure(bg=p["bg_panel"], fg=p["accent_bright"])
+        self._act_det_btn.apply_theme(p)
+        self._act_details_drawer.configure(bg=p["bg_tile"], highlightbackground=p["border"])
+        self._act_details_lbl.configure(bg=p["bg_tile"], fg=p["fg_muted"])
+        for box, tl, vl in self._act_kpi_lbls:
+            box.configure(bg=p["bg_panel"])
+            tl.configure(bg=p["bg_panel"], fg=p["fg_muted"])
+            vl.configure(bg=p["bg_panel"], fg=p["fg_text"])
+        for sep in self._act_kpi_seps:
+            sep.configure(bg=p["border"])
+        self._active_canvas.configure(bg=p["canvas_bg"])
+        self._vid_bar.apply_theme(p)
+        self._act_batch_bar.apply_theme(p)
+        self._pq_scroll.apply_theme(p)
+        self._render_active_queue()
 
-    def _sync_idle_video_counts(self) -> None:
-        """Update queue count statistics when not actively processing a batch."""
-        if self._is_running:
-            return
-        total = len(self._video_paths)
-        self._total_videos_var.set(f"{total:,}")
-        self._videos_progress_var.set(f"0 / {total}")
-        self._remaining_videos_var.set(f"{total:,}")
-        if total == 0:
-            self._folder_summary_var.set("No videos queued — click Select Folder or open Video Tracker.")
-        else:
-            s = self._tracker_engine.analyze_paths(self._video_paths, probe_headers=False)
-            self._folder_summary_var.set(
-                f"Queued Unique: {s.total_unique}  |  Completed: {s.completed}  |  "
-                f"Failed: {s.failed}  |  Interrupted: {s.interrupted}  |  "
-                f"Remaining: {s.remaining_unique}  |  Est. {_fmt_hms(s.estimated_remaining_sec)}"
-            )
+        # Re-theme sibling views
+        self._gallery_view.apply_theme(p)
+        if self._enhancer_window is not None:
+            self._enhancer_window.apply_theme(p)
+        if self._tracker_window is not None:
+            self._tracker_window.apply_theme(p)
+        if self._history_window is not None:
+            self._history_window.apply_theme(p)
 
-    def _append_videos(self, paths: list[Path]) -> int:
-        existing_paths = {str(p.resolve()).lower() for p in self._video_paths}
-        existing_fps: set[tuple[int, str]] = set()
-        for p in self._video_paths:
-            try:
-                existing_fps.add(self._history.get_fingerprint(p))
-            except Exception:
-                pass
+        self._refresh_nav_styles()
+        self._refresh_footer()
 
-        added = 0
-        for p in paths:
-            k = str(p.resolve()).lower()
-            if k in existing_paths:
-                continue
-            fp_key = None
-            try:
-                fp_key = self._history.get_fingerprint(p)
-                if fp_key in existing_fps:
-                    continue
-            except Exception:
-                pass
-            existing_paths.add(k)
-            if fp_key is not None:
-                existing_fps.add(fp_key)
-            self._video_paths.append(p)
-            self._listbox.insert("end", str(p))
-            added += 1
-        if added:
-            self._status_var.set(f"Added {added} video(s). Total queued: {len(self._video_paths)}")
-            self._sync_idle_video_counts()
-        return added
-
-    def _handle_video_selection(self, paths: list[Path], is_bulk: bool) -> None:
-        if not paths:
-            return
-        analysis = self._history.analyze_selection(paths, current_queue_paths=self._video_paths)
-
-        if not is_bulk and len(paths) == 1:
-            if analysis.in_queue_duplicates:
-                dup_name = analysis.in_queue_duplicates[0].video_path.name
-                self._status_var.set(f"'{dup_name}' is already in the current queue.")
-                messagebox.showinfo(
-                    "Already in Queue",
-                    f"'{dup_name}' (or an identical copy) is already in the current processing queue.",
-                    parent=self.root,
-                )
-                return
-
-            if analysis.already_processed:
-                item = analysis.already_processed[0]
-                dlg = SingleDuplicateDialog(self.root, item)
-                self.root.wait_window(dlg)
-                if dlg.decision == "process_again":
-                    added = self._append_videos([item.video_path])
-                    if added:
-                        self._status_var.set(
-                            f"Queued '{item.video_path.name}' for reprocessing. Total queued: {len(self._video_paths)}"
-                        )
-                else:
-                    self._pending_skipped_count += 1
-                    self._status_var.set(f"Skipped already processed video: {item.video_path.name}")
-                return
-
-            eligible = [i.video_path for i in analysis.new_videos] + [
-                i.video_path for i in analysis.previously_failed
-            ]
-            added = self._append_videos(eligible)
-            if added and analysis.previously_failed:
-                prev_status = analysis.previously_failed[0].matched_record.status if analysis.previously_failed[0].matched_record else "Failed"
-                self._status_var.set(
-                    f"Added previously {prev_status.lower()} video '{eligible[0].name}' for processing. "
-                    f"Total queued: {len(self._video_paths)}"
-                )
-            return
-
-        # Bulk / multi-video selection
-        if analysis.already_processed:
-            dlg = BulkDuplicateSummaryDialog(self.root, analysis)
-            self.root.wait_window(dlg)
-            added = self._append_videos(dlg.videos_to_add)
-            skipped = len(analysis.already_processed) - max(
-                0, added - len(analysis.new_videos) - len(analysis.previously_failed)
-            )
-            if skipped > 0:
-                self._pending_skipped_count += skipped
-            in_q = len(analysis.in_queue_duplicates)
-            parts = [f"Added {added} video(s)"]
-            if skipped > 0:
-                parts.append(f"skipped {skipped} processed")
-            if in_q > 0:
-                parts.append(f"skipped {in_q} already in queue")
-            self._status_var.set(f"{', '.join(parts)}. Total queued: {len(self._video_paths)}")
-            return
-
-        eligible = [i.video_path for i in analysis.new_videos] + [
-            i.video_path for i in analysis.previously_failed
-        ]
-        added = self._append_videos(eligible)
-        in_q = len(analysis.in_queue_duplicates)
-        if added == 0 and in_q > 0:
-            self._status_var.set(f"All {in_q} selected video(s) are already in the current queue.")
-            messagebox.showinfo(
-                "Already in Queue",
-                f"All {in_q} selected video(s) are already in the current processing queue.",
-                parent=self.root,
-            )
-        elif in_q > 0:
-            self._status_var.set(
-                f"Added {added} video(s) ({in_q} duplicate(s) already in queue skipped). "
-                f"Total queued: {len(self._video_paths)}"
-            )
-
-    def _add_single_video(self) -> None:
-        f = filedialog.askopenfilename(
-            title="Select Video",
-            filetypes=[("Video files", "*.mov *.mp4 *.m4v *.mkv *.avi *.mts *.m2ts"), ("All files", "*.*")],
-        )
-        if f:
-            self._handle_video_selection(discover_videos([f]), is_bulk=False)
-
-    def _add_multiple_videos(self) -> None:
-        fs = filedialog.askopenfilenames(
-            title="Select Multiple Videos",
-            filetypes=[("Video files", "*.mov *.mp4 *.m4v *.mkv *.avi *.mts *.m2ts"), ("All files", "*.*")],
-        )
-        if fs:
-            paths = discover_videos(list(fs))
-            self._handle_video_selection(paths, is_bulk=(len(paths) > 1))
-
-    def _add_folder(self) -> None:
-        d = filedialog.askdirectory(title="Select Folder Containing Wedding Videos")
-        if d:
-            found = discover_videos([d])
-            if not found:
-                messagebox.showinfo("No Videos Found", f"No supported video files found in:\n{d}", parent=self.root)
-                return
-            self._handle_video_selection(found, is_bulk=True)
-
-    def _clear_videos(self) -> None:
-        self._video_paths.clear()
-        self._listbox.delete(0, "end")
-        self._pending_skipped_count = 0
-        self._status_var.set("Video queue cleared.")
-        self._sync_idle_video_counts()
-
-    def _choose_output(self) -> None:
-        d = filedialog.askdirectory(title="Select Output Folder")
-        if d:
-            self._output_var.set(d)
-            self._history.import_existing_csv_reports([Path(d)])
-            self._refresh_history_window()
-
+    # ------------------------------------------------------------------
+    # Compatibility Navigation & Toggle Methods (for existing tests)
+    # ------------------------------------------------------------------
     def _open_history(self) -> None:
-        if self._history_window is not None and self._history_window.winfo_exists():
-            self._history_window.refresh()
-            self._history_window.lift()
-            self._history_window.focus_force()
-            return
-        self._history_window = ProcessingHistoryWindow(
-            self.root,
-            self._history,
-            on_process_again=self._queue_reprocess_from_history,
-        )
+        self._switch_tab("history")
 
     def _open_enhancer(self) -> None:
-        if self._enhancer_window is not None and self._enhancer_window.winfo_exists():
-            self._enhancer_window.lift()
-            self._enhancer_window.focus_force()
-            return
-        self._enhancer_window = AIPhotoEnhancerWindow(
-            self.root,
-            default_output_dir=Path(self._output_var.get().strip() or str(DEFAULT_OUTPUT_DIR)),
-        )
+        self._switch_tab("enhancer")
 
-    def _open_tracker(self, initial_paths: Optional[list[Path]] = None, batch_id: Optional[str] = None) -> None:
-        if self._tracker_window is not None and self._tracker_window.winfo_exists():
-            if initial_paths is not None:
-                self._tracker_window._batch_id = None
-                self._tracker_window._selected_paths = list(initial_paths)
-            elif batch_id is not None:
-                self._tracker_window._batch_id = batch_id
-                self._tracker_window._selected_paths = None
-            self._tracker_window.refresh()
-            self._tracker_window.lift()
-            self._tracker_window.focus_force()
-            return
-        self._tracker_window = VideoTrackerWindow(
-            self.root,
-            self._history,
-            initial_paths=initial_paths,
-            batch_id=batch_id,
-            on_queue_videos=self._queue_videos_from_tracker,
-        )
+    def _open_tracker(self) -> None:
+        self._switch_tab("tracker")
 
-    def _open_tracker_for_queue(self) -> None:
-        self._open_tracker(initial_paths=self._video_paths if self._video_paths else None)
-
-    def _queue_videos_from_tracker(self, paths: list[Path], label: str, parent_batch_id: Optional[str] = None) -> None:
-        self._clear_videos()
-        added = self._append_videos(paths)
-        if parent_batch_id:
-            self._active_parent_batch_id = parent_batch_id
-        self._status_var.set(f"{label}: queued {added} video(s). Click Start Processing when ready.")
-
-    def _quick_retry_failed(self) -> None:
-        unresolved = self._history.get_unresolved_failed_videos()
-        paths = [Path(r.source_path) for r in unresolved if Path(r.source_path).is_file()]
-        if not paths:
-            messagebox.showinfo("Retry Failed Only", "No accessible unresolved failed videos found in history.", parent=self.root)
-            return
-        parent_bid = unresolved[0].batch_id if unresolved else ""
-        self._queue_videos_from_tracker(paths, "Retry Failed Only", parent_batch_id=parent_bid)
-
-    def _retry_last_failed(self) -> None:
-        paths = [p for p in self._last_failed_video_paths if p.is_file()]
-        if not paths:
-            self._quick_retry_failed()
-            return
-        self._queue_videos_from_tracker(paths, f"Retry {len(paths)} Failed Videos", parent_batch_id=self._active_batch_id or "")
-
-    def _change_source_location(self) -> None:
-        if self._drive_wait_kind == "output":
-            d = filedialog.askdirectory(title="Select Alternative Output Folder", parent=self.root)
-            if d:
-                self._output_var.set(d)
-                self._drive_wait_ctrl.request_change_source(d)
-        else:
-            f = filedialog.askopenfilename(
-                title="Locate Relocated Source Video",
-                filetypes=[("Video files", "*.mov *.mp4 *.m4v *.mkv *.avi *.mts *.m2ts"), ("All files", "*.*")],
-                parent=self.root,
+    def _open_gallery(self) -> None:
+        self._extractor_subview = "gallery"
+        if self._all_candidates:
+            self._gallery_view.set_candidates(
+                self._all_candidates,
+                self._last_output_dir,
+                export_format=str(self._last_export_settings.get("export_format", self._format_var.get())),
+                jpeg_quality=int(self._last_export_settings.get("jpeg_quality", self._jpeg_quality_var.get())),
+                output_resolution_mode=str(self._last_export_settings.get("output_resolution_mode", self._res_mode_var.get())),
+                export_orientation=str(self._last_export_settings.get("export_orientation", self._orient_var.get())),
+                custom_width=int(self._last_export_settings.get("custom_width", self._custom_w_var.get())),
+                custom_height=int(self._last_export_settings.get("custom_height", self._custom_h_var.get())),
+                subtle_sharpen=bool(self._last_export_settings.get("subtle_sharpen", self._subtle_sharpen_var.get())),
             )
-            if f:
-                self._drive_wait_ctrl.request_change_source(f)
+        self._switch_tab("extractor")
 
-    def _check_incomplete_batches_on_launch(self) -> None:
+    def _back_from_gallery(self) -> None:
+        self._extractor_subview = "active" if (self._is_running or self._all_candidates) else "idle"
+        self._switch_tab("extractor")
+
+    def _back_to_idle_extractor(self) -> None:
+        self._extractor_subview = "idle"
+        self._switch_tab("extractor")
+
+    def _toggle_alt_stats(self) -> None:
+        self._alt_stats_visible = not self._alt_stats_visible
+        self._active_details_open = self._alt_stats_visible
+        if self._alt_stats_visible:
+            self._idle_det_btn.configure_btn(icon_right="chevron_down")
+            self._act_details_drawer.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 10))
+            self._act_det_btn.configure_btn(icon_right="chevron_down")
+        else:
+            self._idle_det_btn.configure_btn(icon_right="chevron_right")
+            self._act_details_drawer.grid_remove()
+            self._act_det_btn.configure_btn(icon_right="chevron_right")
+
+    def _toggle_active_details(self) -> None:
+        self._toggle_alt_stats()
+
+    def _toggle_advanced(self) -> None:
+        self._adv_open = not self._adv_open
+        if self._adv_open:
+            self._adv_frame.grid(row=10, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 6))
+            self._adv_btn.configure_btn(icon="chevron_down")
+        else:
+            self._adv_frame.grid_remove()
+            self._adv_btn.configure_btn(icon="chevron_right")
+
+    def _on_mode_disp_change(self, _e=None) -> None:
+        self._mode_var.set(_MODE_DISPLAY_TO_VAL.get(self._mode_disp_var.get(), MODE_AUTO))
+
+    def _on_res_disp_change(self, _e=None) -> None:
+        self._res_mode_var.set(_RES_DISPLAY_TO_VAL.get(self._res_disp_var.get(), RES_2X_UHD))
+
+    # ------------------------------------------------------------------
+    # Source Video Management
+    # ------------------------------------------------------------------
+    def _show_add_videos_menu(self) -> None:
+        m = tk.Menu(self.root, tearoff=0)
+        m.add_command(label="Select Single Video...", command=self._add_single_video)
+        m.add_command(label="Select Multiple Videos...", command=self._add_multiple_videos)
+        m.tk_popup(self._add_videos_btn.winfo_rootx(), self._add_videos_btn.winfo_rooty() + self._add_videos_btn.winfo_height())
+
+    def _add_single_video(self) -> None:
+        f = filedialog.askopenfilename(parent=self.root, title="Select Video", filetypes=[("Videos", "*.mov *.mp4 *.m4v *.mkv *.avi *.mts *.m2ts"), ("All files", "*.*")])
+        if f:
+            self._append_videos([Path(f)])
+
+    def _add_multiple_videos(self) -> None:
+        fs = filedialog.askopenfilenames(parent=self.root, title="Select Multiple Videos", filetypes=[("Videos", "*.mov *.mp4 *.m4v *.mkv *.avi *.mts *.m2ts"), ("All files", "*.*")])
+        if fs:
+            self._append_videos([Path(f) for f in fs])
+
+    def _add_folder(self) -> None:
+        d = filedialog.askdirectory(parent=self.root, title="Select Folder Containing Videos")
+        if d:
+            vids = discover_videos([d])
+            if not vids:
+                messagebox.showinfo("No Videos", f"No supported video files found in:\n{d}", parent=self.root)
+                return
+            self._append_videos(vids)
+
+    def _clear_list(self) -> None:
+        if self._is_running:
+            return
+        self._video_paths.clear()
+        self._queue_statuses.clear()
+        self._src_count_var.set("0 videos")
+        self._src_crumb_var.set("No folder selected")
+        self._idle_progress_right_var.set("0 of 0 videos")
+        self._render_idle_video_list()
+
+    def _append_videos(self, raw_paths: list[Path]) -> None:
+        existing_keys = {str(p.resolve()).lower() for p in self._video_paths}
+        unique_new: list[Path] = []
+        for p in raw_paths:
+            k = str(p.resolve()).lower()
+            if k not in existing_keys:
+                existing_keys.add(k)
+                unique_new.append(p)
+        if not unique_new:
+            return
+
+        # Fingerprint duplicate check against history
+        if len(unique_new) == 1:
+            analysis = self._history.analyze_batch_duplicates(unique_new, self._video_paths)
+            if analysis.already_processed or analysis.previously_failed:
+                item = (analysis.already_processed or analysis.previously_failed)[0]
+                dlg = SingleDuplicateDialog(self.root, item)
+                self.root.wait_window(dlg)
+                if dlg.decision == "skip":
+                    return
+                to_add = unique_new
+            else:
+                to_add = unique_new
+        else:
+            analysis = self._history.analyze_batch_duplicates(unique_new, self._video_paths)
+            if analysis.already_processed or analysis.previously_failed:
+                dlg = BulkDuplicateSummaryDialog(self.root, analysis)
+                self.root.wait_window(dlg)
+                if dlg.decision == "cancel":
+                    return
+                if dlg.decision == "skip_dups":
+                    to_add = [it.video_path for it in analysis.new_items]
+                elif dlg.decision == "retry_failed":
+                    to_add = [it.video_path for it in analysis.new_items + analysis.previously_failed]
+                else:
+                    to_add = unique_new
+            else:
+                to_add = unique_new
+
+        for p in to_add:
+            k = str(p).lower()
+            self._video_paths.append(p)
+            self._queue_statuses[k] = "Ready"
+            if k not in self._video_meta_cache and p.is_file():
+                try:
+                    m = probe_video(p)
+                    self._video_meta_cache[k] = (m.duration_sec, m.width, m.height)
+                except Exception:
+                    self._video_meta_cache[k] = (0.0, 0, 0)
+
+        self._src_count_var.set(f"{len(self._video_paths)} video{'s' if len(self._video_paths) != 1 else ''}")
+        self._idle_progress_right_var.set(f"0 of {len(self._video_paths)} videos")
+        if self._video_paths:
+            parent = self._video_paths[0].parent
+            self._src_crumb_var.set(f"{parent.parent.name}  /  {parent.name}" if parent.parent.name else str(parent))
+        self._render_idle_video_list()
+        self._render_active_queue()
+
+    def _render_idle_video_list(self) -> None:
+        p = self._palette
+        inner = self._idle_scroll.inner
+        for ch in inner.winfo_children():
+            ch.destroy()
+
+        if not self._video_paths:
+            tk.Label(inner, text="No source videos added yet.\nClick 'Add folder' or 'Add videos' to begin.", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 10), pady=48).pack()
+            self._lnk_gallery.pack_forget()
+            self._lnk_sheet.pack_forget()
+            return
+
+        for idx, vp in enumerate(self._video_paths):
+            k = str(vp).lower()
+            is_sel = idx == self._selected_queue_idx
+            bg = p["bg_selected"] if is_sel else p["bg_panel"]
+            rf = tk.Frame(inner, bg=bg, cursor="hand2")
+            rf.pack(fill="x", padx=4, pady=2)
+            rf.columnconfigure(0, weight=1)
+
+            left_blk = tk.Frame(rf, bg=bg)
+            left_blk.grid(row=0, column=0, sticky="w", padx=(8, 6), pady=7)
+            tl = tk.Label(left_blk, bg=bg, bd=0)
+            tl.pack(side="left", padx=(0, 12))
+
+            def _apply(ph: ImageTk.PhotoImage, target=tl) -> None:
+                try:
+                    if target.winfo_exists():
+                        target.configure(image=ph)
+                        target._img_ref = ph  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+            ph = self._thumb_loader.request(vp, 112, 62, _apply, is_video=True, radius=6)
+            tl.configure(image=ph)
+
+            dur, vw, vh = self._video_meta_cache.get(k, (0.0, 0, 0))
+            meta = tk.Frame(left_blk, bg=bg)
+            meta.pack(side="left")
+            tk.Label(meta, text=vp.name, bg=bg, fg=p["fg_text"], font=("Segoe UI", 10, "bold"), anchor="w").pack(anchor="w")
+            res_txt = f"{vw} × {vh}" if vw > 0 and vh > 0 else "Video"
+            tk.Label(meta, text=res_txt, bg=bg, fg=p["fg_muted"], font=("Segoe UI", 9), anchor="w").pack(anchor="w")
+
+            tk.Label(rf, text=_fmt_mmss(dur), bg=bg, fg=p["fg_muted"], font=("Segoe UI", 10), width=10).grid(row=0, column=1)
+            st = self._queue_statuses.get(k, "Ready")
+            scol = p["success"] if st in ("Ready", "Completed") else (p["danger"] if st == "Failed" else p["accent_fg"])
+            tk.Label(rf, text=f"●  {st}", bg=bg, fg=scol, font=("Segoe UI", 9, "bold"), width=12, anchor="w").grid(row=0, column=2, sticky="w")
+
+            for w in (rf, left_blk, meta, tl):
+                w.bind("<ButtonRelease-1>", lambda _e, i=idx: self._select_idle_row(i))
+            if not is_sel:
+                tk.Frame(inner, height=1, bg=p["border"]).pack(fill="x", padx=12)
+
+        if self._all_candidates:
+            self._lnk_gallery.pack(side="right", padx=(10, 0))
+        if self._last_contact_sheet and self._last_contact_sheet.is_file():
+            self._lnk_sheet.pack(side="right", padx=(10, 0))
+
+    def _select_idle_row(self, idx: int) -> None:
+        self._selected_queue_idx = idx
+        self._render_idle_video_list()
+
+    def _render_active_queue(self) -> None:
+        p = self._palette
+        inner = self._pq_scroll.inner
+        for ch in inner.winfo_children():
+            ch.destroy()
+
+        for vp in self._video_paths:
+            k = str(vp).lower()
+            st = self._queue_statuses.get(k, "Pending")
+            is_act = (self._active_video_path is not None and str(self._active_video_path).lower() == k) or st == "Processing"
+            bg = p["bg_selected"] if is_act else p["bg_panel"]
+            bd = p["accent_bright"] if is_act else p["bg_panel"]
+            rf = tk.Frame(inner, bg=bg, highlightbackground=bd, highlightthickness=1)
+            rf.pack(fill="x", padx=6, pady=2)
+            rf.columnconfigure(1, weight=1)
+
+            tl = tk.Label(rf, bg=bg, bd=0)
+            tl.grid(row=0, column=0, padx=(8, 10), pady=6)
+
+            def _apply(ph: ImageTk.PhotoImage, target=tl) -> None:
+                try:
+                    if target.winfo_exists():
+                        target.configure(image=ph)
+                        target._img_ref = ph  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+            ph = self._thumb_loader.request(vp, 76, 42, _apply, is_video=True, radius=5)
+            tl.configure(image=ph)
+            tk.Label(rf, text=vp.name, bg=bg, fg=p["fg_text"], font=("Segoe UI", 9, "bold"), anchor="w").grid(row=0, column=1, sticky="w")
+
+            if st == "Completed":
+                ic_n, scol = "check_filled", p["success"]
+            elif st == "Processing":
+                ic_n, scol = "spinner", p["accent_bright"]
+            elif st == "Failed":
+                ic_n, scol = "alert_circle", p["danger"]
+            else:
+                ic_n, scol = "clock_circle", p["fg_muted"]
+            ic = get_icon(ic_n, 16, scol, master=self.root)
+            st_f = tk.Frame(rf, bg=bg)
+            st_f.grid(row=0, column=2, sticky="e", padx=(6, 10))
+            il = tk.Label(st_f, bg=bg, image=ic)
+            il._img_ref = ic  # type: ignore[attr-defined]
+            il.pack(side="left", padx=(0, 6))
+            tk.Label(st_f, text=st, bg=bg, fg=p["fg_text"] if is_act else p["fg_muted"], font=("Segoe UI", 9)).pack(side="left")
+
+    def _render_active_preview(self) -> None:
+        cv_w = self._active_canvas
+        cv_w.delete("all")
+        cw = max(120, cv_w.winfo_width())
+        ch = max(120, cv_w.winfo_height())
+        if self._active_preview_rgb is None:
+            cv_w.create_text(cw // 2, ch // 2, text="Waiting for decoded frame...", fill=self._palette["fg_muted"], font=("Segoe UI", 10))
+            return
+        rgb = self._active_preview_rgb
+        ih, iw = rgb.shape[:2]
+        sc = min(cw / max(1.0, float(iw)), ch / max(1.0, float(ih)))
+        dw, dh = max(1, int(round(iw * sc))), max(1, int(round(ih * sc)))
+        pil = Image.fromarray(rgb).resize((dw, dh), Image.Resampling.LANCZOS)
+        self._active_preview_photo = ImageTk.PhotoImage(pil, master=cv_w)
+        cv_w.create_image(cw // 2, ch // 2, image=self._active_preview_photo, anchor="center")
+
+    # ------------------------------------------------------------------
+    # Dialogs & Settings
+    # ------------------------------------------------------------------
+    def _select_output(self) -> None:
+        d = filedialog.askdirectory(parent=self.root, title="Select Output Folder")
+        if d:
+            self._output_var.set(d)
+
+    def _open_output_folder(self) -> None:
+        out = Path(self._output_var.get().strip() or str(DEFAULT_OUTPUT_DIR))
+        out.mkdir(parents=True, exist_ok=True)
         try:
-            incomplete = self._history.list_incomplete_batches(limit=3)
+            os.startfile(str(out))
         except Exception:
-            return
-        if not incomplete:
-            return
-        info = incomplete[0]
-        dlg = IncompleteBatchRecoveryDialog(self.root, info)
-        self.root.wait_window(dlg)
-        if dlg.decision == "resume":
-            st = info.settings or {}
-            if st.get("mode"):
-                self._mode_var.set(str(st["mode"]))
-            if st.get("analysis_mode"):
-                self._analysis_var.set(str(st["analysis_mode"]))
-            if st.get("export_orientation"):
-                self._orientation_var.set(str(st["export_orientation"]))
-            if st.get("export_format"):
-                self._format_var.set(str(st["export_format"]))
-            if st.get("output_resolution_mode"):
-                self._res_mode_var.set(str(st["output_resolution_mode"]))
-            if info.batch.output_folder:
-                self._output_var.set(info.batch.output_folder)
-            rem_paths = [Path(p) for p in info.remaining_paths if Path(p).is_file()]
-            self._queue_videos_from_tracker(rem_paths, f"Resume Batch {info.batch.batch_id}", parent_batch_id=info.batch.batch_id)
-        elif dlg.decision == "details":
-            self._open_tracker(batch_id=info.batch.batch_id)
+            webbrowser.open(out.as_uri())
 
-    def _refresh_history_window(self) -> None:
-        if self._history_window is not None and self._history_window.winfo_exists():
-            self._history_window.refresh()
-
-    def _queue_reprocess_from_history(self, video_path: Path) -> None:
-        added = self._append_videos([video_path])
-        if added:
-            self._status_var.set(
-                f"Queued '{video_path.name}' from History for reprocessing. Total queued: {len(self._video_paths)}"
-            )
+    def _open_contact_sheet(self) -> None:
+        if self._last_contact_sheet and self._last_contact_sheet.is_file():
+            webbrowser.open(self._last_contact_sheet.as_uri())
         else:
-            self._status_var.set(f"'{video_path.name}' is already in the current queue.")
+            messagebox.showinfo("Contact Sheet", "No contact sheet generated yet.", parent=self.root)
 
     def _open_roi(self) -> None:
         if not self._video_paths:
-            messagebox.showinfo("Manual Region", "Select at least one video first to preview a frame.", parent=self.root)
+            messagebox.showinfo("Add Video First", "Add a source video first to draw a foreground ROI.", parent=self.root)
             return
         dlg = _ROISelectorDialog(self.root, self._video_paths[0], self._manual_roi)
         self.root.wait_window(dlg)
         if dlg.applied:
             self._manual_roi = dlg.roi
-            if dlg.roi:
-                x1, y1, x2, y2 = dlg.roi
-                self._roi_label_var.set(f"Region: Manual ROI ({x1:.2f}, {y1:.2f}, {x2:.2f}, {y2:.2f})")
-            else:
-                self._roi_label_var.set("Region: Auto (Full Frame)")
+            self._roi_status_var.set("Custom ROI set" if dlg.roi else "Full frame (auto)")
 
     def _open_weights(self) -> None:
-        dlg = _WeightsDialog(self.root, self._custom_weights)
+        base = self._custom_weights or MODE_WEIGHTS.get(self._mode_var.get(), MODE_WEIGHTS["Portrait"])
+        dlg = _WeightsDialog(self.root, dict(base))
         self.root.wait_window(dlg)
-        if dlg.result:
+        if dlg.result is not None:
             self._custom_weights = dlg.result
-            self._mode_var.set("Manual")
-            self._mode_desc_var.set(MODE_DESCRIPTIONS["Manual"])
 
-    def _start(self) -> None:
-        if self._worker and self._worker.is_alive():
-            return
-        if not self._video_paths:
-            messagebox.showwarning("No Videos Selected", "Please select a video folder or video file(s) first.", parent=self.root)
-            return
-
-        out_dir = Path(self._output_var.get().strip() or str(DEFAULT_OUTPUT_DIR))
-        dm = DriveMonitor()
-        sp_rep = dm.check_preflight_disk_space(
-            out_dir,
-            num_videos=len(self._video_paths),
-            best_per_video=max(1, int(self._num_best_var.get())),
-            alt_per_video=max(0, int(self._num_alt_var.get())),
-            export_both_orientations=(self._orientation_var.get() == ORIENT_BOTH),
-            export_format=self._format_var.get(),
-            output_resolution_mode=self._res_mode_var.get(),
-        )
-        if not sp_rep.accessible or not sp_rep.writable:
-            messagebox.showerror("Output Folder Error", sp_rep.message, parent=self.root)
-            return
-        if not sp_rep.sufficient:
-            if not messagebox.askyesno(
-                "Low Disk Space Warning",
-                f"{sp_rep.message}\n\nContinue processing anyway?",
-                parent=self.root,
-            ):
-                return
-
-        cfg = ExtractionConfig(
+    # ------------------------------------------------------------------
+    # Processing Pipeline Lifecycle (Active Processing Screen 6)
+    # ------------------------------------------------------------------
+    def _build_config(self) -> ExtractionConfig:
+        return ExtractionConfig(
             mode=self._mode_var.get(),
-            num_best=max(1, int(self._num_best_var.get())),
-            num_alternatives=max(0, int(self._num_alt_var.get())),
-            min_time_sep_sec=max(0.0, float(self._min_sep_var.get())),
+            num_best=max(1, int(self._count_var.get())),
+            num_alternatives=max(0, int(self._alt_count_var.get())),
+            min_time_sep_sec=max(0.1, float(self._min_sep_var.get())),
             analysis_mode=self._analysis_var.get(),
             export_format=self._format_var.get(),
-            jpeg_quality=max(98, min(100, int(self._jpeg_q_var.get()))),
-            jpeg_subsampling=0,
+            jpeg_quality=max(98, min(100, int(self._jpeg_quality_var.get()))),
             output_resolution_mode=self._res_mode_var.get(),
-            export_orientation=self._orientation_var.get(),
-            custom_width=max(64, int(self._custom_w_var.get())),
-            custom_height=max(64, int(self._custom_h_var.get())),
+            export_orientation=self._orient_var.get(),
+            custom_width=max(320, int(self._custom_w_var.get())),
+            custom_height=max(240, int(self._custom_h_var.get())),
             subtle_sharpen=bool(self._subtle_sharpen_var.get()),
             manual_roi=self._manual_roi,
-            custom_weights=self._custom_weights if self._mode_var.get() == "Manual" else None,
-            output_dir=out_dir,
+            custom_weights=self._custom_weights,
+            output_dir=Path(self._output_var.get().strip() or str(DEFAULT_OUTPUT_DIR)),
         )
 
-        self._pause_event.clear()
-        self._cancel_event.clear()
-        self._progress["value"] = 0.0
-        self._start_btn.configure(state="disabled")
-        self._pause_btn.configure(state="normal", text="Pause")
-        self._cancel_btn.configure(state="normal")
-        self._results.clear()
-        self._all_candidates.clear()
+    def _start_processing(self) -> None:
+        if self._is_running:
+            return
+        if not self._video_paths:
+            messagebox.showwarning("No Videos", "Add at least one source video or folder first.", parent=self.root)
+            return
 
+        cfg = self._build_config()
         videos = list(self._video_paths)
-        total_vids = len(videos)
-        skipped_vids = self._pending_skipped_count
-        self._pending_skipped_count = 0
-
-        # Initialize real-time statistics & wall-clock timestamps for this new batch
-        now_wall = datetime.now()
-        self._is_running = True
-        self._is_paused = False
-        self._was_cancelled = False
-        self._run_started_mono = time.monotonic()
-        self._run_started_wall = now_wall
-        self._run_finished_wall = None
-        self._pause_started_mono = None
-        self._paused_total_sec = 0.0
-        self._sleep_dur_sec = 0.0
-        self._drive_wait_dur_sec = 0.0
-        self._active_wall_sec = 0.0
-        self._final_elapsed_sec = None
-        self._final_paused_sec = None
-        self._final_wall_sec = None
-        self._finished_clock_str = None
-        self._overall_fraction = 0.0
-        self._last_pipeline_eta_sec = None
-        self._last_eta_mono = None
-        self._last_remaining_sec = None
-        self._batch_total_videos = total_vids
-        self._batch_videos_completed = 0
-        self._batch_failed_videos = 0
-        self._batch_skipped_videos = skipped_vids
-        self._batch_best_landscape = 0
-        self._batch_best_portrait = 0
-        self._batch_alt_landscape = 0
-        self._batch_alt_portrait = 0
-        self._batch_landscape_exported = 0
-        self._batch_portrait_exported = 0
-
-        is_auto_mode = cfg.mode == MODE_AUTO
-        self._selected_mode_var.set("Auto Detect" if is_auto_mode else cfg.mode)
-        self._detected_mode_var.set("Analyzing..." if is_auto_mode else cfg.mode)
-        self._primary_subjects_var.set("0")
-        self._confidence_var.set("Pending" if is_auto_mode else "Manual")
-        self._scene_num_var.set("1")
-        self._video_prog_pct_var.set("0%")
-
-        self._started_at_var.set(_fmt_clock(now_wall))
-        self._elapsed_label_var.set("Elapsed Processing Time")
-        self._elapsed_var.set("00:00:00")
-        self._paused_dur_var.set("00:00:00 / 00:00:00 / 00:00:00")
-        self._sleep_dur_var.set("00:00:00")
-        self._drive_wait_dur_var.set("00:00:00")
-        self._wall_dur_var.set("00:00:00")
-        self._eta_var.set("--:--:--")
-        self._completion_clock_var.set("Calculating...")
-        self._finished_at_var.set("--")
-        self._active_dur_var.set("00:00:00")
-        self._progress_pct_var.set("0.0%")
-        self._cur_video_var.set("-")
-        self._total_videos_var.set(f"{total_vids:,}")
-        self._videos_progress_var.set(f"0 / {total_vids}")
-        self._remaining_videos_var.set(f"{total_vids:,}")
-        self._failed_skipped_var.set(f"0 / {skipped_vids}")
-        self._speed_var.set("0.0 FPS")
-        self._frames_var.set("0")
-        self._selected_var.set("0")
-        self._landscape_exported_var.set("0 L / 0 P")
-        self._portrait_exported_var.set("0")
-        self._best_total_var.set("0")
-        self._alt_landscape_var.set("0")
-        self._alt_portrait_var.set("0")
-        self._alt_total_var.set("0")
-        self._grand_total_exported_var.set("0")
-
-        # Create persistent Batch History record + linked Pending video records
-        batch_settings = {
-            "mode": cfg.mode,
-            "analysis_mode": cfg.analysis_mode,
-            "num_best": cfg.num_best,
-            "num_alternatives": cfg.num_alternatives,
-            "min_time_sep_sec": cfg.min_time_sep_sec,
+        self._last_output_dir = cfg.output_dir
+        self._last_export_settings = {
             "export_format": cfg.export_format,
             "jpeg_quality": cfg.jpeg_quality,
             "output_resolution_mode": cfg.output_resolution_mode,
             "export_orientation": cfg.export_orientation,
+            "custom_width": cfg.custom_width,
+            "custom_height": cfg.custom_height,
             "subtle_sharpen": cfg.subtle_sharpen,
         }
-        parent_bid = self._active_parent_batch_id
-        self._active_parent_batch_id = ""
-        self._last_failed_video_paths.clear()
-        self._retry_failed_btn.pack_forget()
-        self._drive_banner.grid_remove()
+
+        self._pause_event.clear()
+        self._cancel_event.clear()
+        self._drive_wait_ctrl.reset()
+        self._drive_banner.grid_forget()
+        self._drive_banner_visible = False
+
+        self._is_running = True
+        self._is_paused = False
+        self._run_started_mono = time.monotonic()
+        self._batch_started_wall_dt = datetime.now()
+        self._pause_started_mono = None
+        self._paused_total_sec = 0.0
+        self._final_elapsed_sec = None
+        self._final_paused_sec = None
+        self._overall_fraction = 0.0
+        self._video_fraction = 0.0
+        self._current_eta_sec = None
+        self._all_candidates.clear()
+        self._last_failed_count = 0
+
+        for vp in videos:
+            self._queue_statuses[str(vp).lower()] = "Pending"
+        self._active_status_badge_var.set("●  Running")
+        self._active_completed_var.set(f"0 / {len(videos)}")
+        self._active_frames_var.set("0")
+        self._active_fps_var.set("0.0 FPS")
+        self._active_time_var.set("00:00:00")
+        self._active_eta_var.set("--:--:--")
+        self._active_batch_pct_var.set("0%")
+        self._active_best_tot_var.set("0")
+        self._active_lp_var.set("0 / 0")
+        self._act_batch_bar.set_value(0.0)
+        self._vid_bar.set_value(0.0)
+
+        # Auto-switch nested Extractor subview to Screen 6 (Active Processing)
+        self._extractor_subview = "active"
+        self._switch_tab("extractor")
+        self._render_active_queue()
 
         batch_rec = self._history.create_batch_record(
-            total_videos_selected=total_vids,
+            total_videos_selected=len(videos),
             selected_mode=cfg.mode,
-            output_folder=out_dir,
-            skipped_videos=skipped_vids,
-            started_at=now_wall.strftime("%Y-%m-%d %H:%M:%S"),
-            settings=batch_settings,
-            parent_batch_id=parent_bid,
+            output_folder=cfg.output_dir,
+            settings=self._last_export_settings,
+            parent_batch_id=self._active_parent_batch_id,
         )
         self._active_batch_id = batch_rec.batch_id
-        batch_id = batch_rec.batch_id
+        self._active_parent_batch_id = ""
 
-        run_record_ids: dict[str, int] = {}
-        for vp in videos:
-            rec = self._history.create_run_record(
-                video_path=vp,
-                photography_mode=cfg.mode,
-                output_folder=out_dir,
-                status=STATUS_PENDING,
-                batch_id=batch_id,
-                parent_batch_id=parent_bid,
-            )
-            run_record_ids[str(vp.resolve()).lower()] = rec.id
-        self._refresh_history_window()
-        self._batch_status_var.set("Processing")
-
-        batch_accum = {
-            "completed": 0,
-            "failed": 0,
-            "cancelled": 0,
-            "frames": 0,
-            "best_l": 0,
-            "best_p": 0,
-            "alt_l": 0,
-            "alt_p": 0,
-            "modes": [],
-        }
-
-        def on_video_event(event: str, vpath: Path, res: Optional[VideoExtractionResult]) -> None:
-            key = str(vpath.resolve()).lower()
-            rec_id = run_record_ids.get(key)
-            if rec_id is None:
+        def _on_preview(rgb_small: np.ndarray, vname: str, f_idx: int) -> None:
+            if self._is_destroyed:
                 return
-            if event == "started":
-                self._history.update_run_record(rec_id, status=STATUS_PROCESSING)
-            elif event == "cancelled":
-                batch_accum["cancelled"] += 1
-                self._history.update_run_record(
-                    rec_id,
-                    status=STATUS_CANCELLED,
-                    error_message="Cancelled by user before processing started",
-                )
-            elif event == "finished" and res is not None:
-                exported_paths: list[str] = []
-                best_l = best_p = alt_l = alt_p = 0
-                for c in res.best_candidates:
-                    if c.exported_path is not None and c.exported_path != c.portrait_exported_path:
-                        best_l += 1
-                        exported_paths.append(str(c.exported_path))
-                    if c.portrait_exported_path is not None:
-                        best_p += 1
-                        exported_paths.append(str(c.portrait_exported_path))
-                for c in res.alternative_candidates:
-                    if c.exported_path is not None and c.exported_path != c.portrait_exported_path:
-                        alt_l += 1
-                        exported_paths.append(str(c.exported_path))
-                    if c.portrait_exported_path is not None:
-                        alt_p += 1
-                        exported_paths.append(str(c.portrait_exported_path))
-
-                if res.ok:
-                    final_status = STATUS_COMPLETED
-                    err_msg = ""
-                    batch_accum["completed"] += 1
-                elif res.error == "Cancelled by user":
-                    final_status = STATUS_CANCELLED
-                    err_msg = res.error or ""
-                    batch_accum["cancelled"] += 1
-                else:
-                    final_status = STATUS_FAILED
-                    err_msg = res.error or "Processing failed"
-                    batch_accum["failed"] += 1
-
-                batch_accum["frames"] += res.frames_analyzed
-                batch_accum["best_l"] += best_l
-                batch_accum["best_p"] += best_p
-                batch_accum["alt_l"] += alt_l
-                batch_accum["alt_p"] += alt_p
-                for dm in (res.detected_modes or [res.mode]):
-                    if dm and dm not in batch_accum["modes"]:
-                        batch_accum["modes"].append(dm)
-
-                self._history.update_run_record(
-                    rec_id,
-                    status=final_status,
-                    landscape_count=best_l + alt_l,
-                    portrait_count=best_p + alt_p,
-                    best_landscape_count=best_l,
-                    best_portrait_count=best_p,
-                    alt_landscape_count=alt_l,
-                    alt_portrait_count=alt_p,
-                    processing_duration_sec=res.elapsed_sec,
-                    output_folder=out_dir,
-                    exported_files=exported_paths,
-                    error_message=err_msg,
-                    detected_modes=res.detected_modes or [res.mode],
-                    classification_confidence=res.classification_confidence or "Manual",
-                    classification_uncertain=res.classification_uncertain,
-                    scenes=[s.to_dict() for s in res.scene_segments],
-                    error_category=res.error_category,
-                    last_analyzed_frame=res.last_analyzed_frame,
-                    source_drive_available=res.source_drive_available,
-                    output_drive_available=res.output_drive_available,
-                    video_duration_sec=res.metadata.duration_sec if res.metadata else 0.0,
-                    total_frames=res.metadata.frame_count if res.metadata else res.frames_analyzed,
-                )
-                self._history.update_batch_record(
-                    batch_id,
-                    videos_completed=batch_accum["completed"],
-                    failed_videos=batch_accum["failed"],
-                    cancelled_videos=batch_accum["cancelled"],
-                    total_frames_analyzed=batch_accum["frames"],
-                    detected_modes=list(batch_accum["modes"]),
-                    best_landscape_count=batch_accum["best_l"],
-                    best_portrait_count=batch_accum["best_p"],
-                    alt_landscape_count=batch_accum["alt_l"],
-                    alt_portrait_count=batch_accum["alt_p"],
-                    total_photos_exported=(
-                        batch_accum["best_l"] + batch_accum["best_p"] + batch_accum["alt_l"] + batch_accum["alt_p"]
-                    ),
-                )
-            self._ui_queue.put(("history_refresh", None))
+            try:
+                if self._preview_queue.full():
+                    try:
+                        self._preview_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                self._preview_queue.put_nowait((rgb_small, vname, f_idx))
+            except Exception:
+                pass
 
         def worker() -> None:
             pipeline = FramePickPipeline(
                 config=cfg,
                 pause_event=self._pause_event,
                 cancel_event=self._cancel_event,
-                progress_callback=lambda upd: self._ui_queue.put(("progress", upd)),
-                video_event_callback=on_video_event,
+                progress_callback=lambda upd: None if self._is_destroyed else self._ui_queue.put(("progress", upd)),
+                preview_callback=_on_preview,
+                drive_monitor=self._drive_monitor,
                 drive_wait_controller=self._drive_wait_ctrl,
-                batch_id=batch_id,
+                batch_id=batch_rec.batch_id,
                 history_store=self._history,
             )
             try:
-                res = pipeline.process_batch(videos, skipped_videos=skipped_vids)
-                self._ui_queue.put(("finished", (res, batch_id, list(batch_accum["modes"]), batch_accum["cancelled"])))
+                res_list, master_sheet = pipeline.process_batch(videos)
+                if not self._is_destroyed:
+                    self._ui_queue.put(("done", (res_list, master_sheet, batch_rec.batch_id)))
             except Exception as exc:
-                for rid in run_record_ids.values():
-                    cur = self._history.get_record(rid)
-                    if cur and cur.status in (STATUS_PENDING, STATUS_PROCESSING):
-                        self._history.update_run_record(
-                            rid,
-                            status=STATUS_FAILED,
-                            error_message=str(exc),
-                        )
-                self._ui_queue.put(("history_refresh", None))
-                self._ui_queue.put(("crash", (str(exc), batch_id)))
+                if not self._is_destroyed:
+                    self._ui_queue.put(("error", str(exc)))
             finally:
                 pipeline.close()
 
@@ -1368,7 +1615,6 @@ class FramePickApp:
         self._worker.start()
 
     def _current_paused_sec(self) -> float:
-        """Total accumulated paused seconds including any live in-progress pause."""
         if self._final_paused_sec is not None:
             return self._final_paused_sec
         extra = 0.0
@@ -1377,7 +1623,6 @@ class FramePickApp:
         return max(0.0, self._paused_total_sec + extra)
 
     def _active_elapsed_sec(self) -> float:
-        """Elapsed active processing seconds (strictly excluding paused intervals)."""
         if self._final_elapsed_sec is not None:
             return self._final_elapsed_sec
         if self._run_started_mono is None:
@@ -1389,443 +1634,285 @@ class FramePickApp:
         )
         return max(0.0, (now_mono - self._run_started_mono) - self._paused_total_sec)
 
-    def _compute_remaining_sec(self, active_elapsed: float) -> Optional[float]:
-        """Compute estimated remaining seconds for the entire batch."""
-        frac = max(0.0, min(1.0, self._overall_fraction))
-        if frac >= 1.0:
-            return 0.0
-
-        # Prefer batch-wide rate once meaningful progress is observed
-        if frac >= 0.005 and active_elapsed >= 1.0:
-            batch_est = active_elapsed * (1.0 - frac) / frac
-            if (
-                self._batch_total_videos == 1
-                and frac < 0.05
-                and self._last_pipeline_eta_sec is not None
-                and self._last_eta_mono is not None
-            ):
-                delta = max(0.0, time.monotonic() - self._last_eta_mono)
-                return max(0.0, self._last_pipeline_eta_sec - delta)
-            return max(0.0, batch_est)
-
-        # Early single-video fallback from frame-rate ETA
-        if (
-            self._batch_total_videos == 1
-            and self._last_pipeline_eta_sec is not None
-            and self._last_eta_mono is not None
-        ):
-            delta = max(0.0, time.monotonic() - self._last_eta_mono)
-            return max(0.0, self._last_pipeline_eta_sec - delta)
-
-        return None
-
-    def _refresh_time_stats(self) -> None:
-        """Refresh all time statistics simultaneously (supports >24h & overnight dates)."""
-        if self._is_running:
-            elapsed = self._active_elapsed_sec()
-            paused = self._current_paused_sec()
-            self._elapsed_var.set(_fmt_hms(elapsed))
-            self._active_dur_var.set(_fmt_hms(elapsed))
-            self._paused_dur_var.set(
-                f"{_fmt_hms(paused)} / {_fmt_hms(self._sleep_dur_sec)} / {_fmt_hms(self._drive_wait_dur_sec)}"
-            )
-            self._finished_at_var.set("--")
-            if self._is_paused:
-                self._eta_var.set(_fmt_hms(self._last_remaining_sec))
-                self._completion_clock_var.set("Paused")
-                return
-
-            rem = self._compute_remaining_sec(elapsed)
-            self._last_remaining_sec = rem
-            if rem is not None:
-                self._eta_var.set(_fmt_hms(rem))
-                est_done = datetime.now() + timedelta(seconds=rem)
-                self._completion_clock_var.set(_fmt_clock(est_done, reference_start=self._run_started_wall))
-            else:
-                self._eta_var.set("--:--:--")
-                self._completion_clock_var.set("Calculating...")
-            return
-
-        if self._final_elapsed_sec is not None:
-            self._elapsed_var.set(_fmt_hms(self._final_elapsed_sec))
-            self._active_dur_var.set(_fmt_hms(self._final_elapsed_sec))
-            self._paused_dur_var.set(
-                f"{_fmt_hms(self._final_paused_sec or 0.0)} / {_fmt_hms(self._sleep_dur_sec)} / {_fmt_hms(self._drive_wait_dur_sec)}"
-            )
-            self._finished_at_var.set(self._finished_clock_str or "--")
-            if self._was_cancelled:
-                self._eta_var.set("--:--:--")
-                self._completion_clock_var.set("Stopped")
-            else:
-                self._eta_var.set("00:00:00")
-                self._completion_clock_var.set(self._finished_clock_str or "--")
-
-    def _tick_stats(self) -> None:
-        """1-second real-time UI ticker for processing statistics."""
-        if self._is_running:
-            self._refresh_time_stats()
-        self.root.after(1000, self._tick_stats)
-
     def _toggle_pause(self) -> None:
-        if self._pause_event.is_set():
+        if not self._is_running:
+            return
+        if self._is_paused:
             if self._pause_started_mono is not None:
                 self._paused_total_sec += max(0.0, time.monotonic() - self._pause_started_mono)
                 self._pause_started_mono = None
             self._is_paused = False
             self._pause_event.clear()
-            self._pause_btn.configure(text="Pause")
-            self._status_var.set("Resumed processing...")
-            self._refresh_time_stats()
+            self._active_status_badge_var.set("●  Running")
         else:
             self._pause_started_mono = time.monotonic()
             self._is_paused = True
             self._pause_event.set()
-            self._pause_btn.configure(text="Resume")
-            self._status_var.set("Paused. Click Resume to continue or Cancel to stop.")
-            self._refresh_time_stats()
+            self._active_status_badge_var.set("●  Paused")
+        self._refresh_footer()
 
-    def _cancel(self) -> None:
+    def _cancel_processing(self) -> None:
+        if not self._is_running:
+            return
         if self._is_paused and self._pause_started_mono is not None:
             self._paused_total_sec += max(0.0, time.monotonic() - self._pause_started_mono)
             self._pause_started_mono = None
             self._is_paused = False
         self._cancel_event.set()
         self._pause_event.clear()
-        self._drive_wait_ctrl.request_cancel()
-        self._status_var.set("Cancelling after current frame...")
+        self._active_status_badge_var.set("●  Cancelling...")
+        self._refresh_footer()
+
+    def _drive_retry(self) -> None:
+        self._drive_wait_ctrl.request_retry()
+
+    def _drive_skip(self) -> None:
+        self._drive_wait_ctrl.request_skip()
+
+    def _drive_change_source(self) -> None:
+        f = filedialog.askopenfilename(parent=self.root, title="Locate Source Video")
+        if f:
+            self._drive_wait_ctrl.request_change_source(Path(f))
+
+    def _queue_from_tracker(self, paths: list[Path], reason: str, parent_batch_id: Optional[str]) -> None:
+        self._video_paths = list(paths)
+        self._queue_statuses = {str(p).lower(): "Ready" for p in paths}
+        self._active_parent_batch_id = parent_batch_id or ""
+        self._src_count_var.set(f"{len(paths)} video{'s' if len(paths) != 1 else ''}")
+        self._idle_progress_right_var.set(f"0 of {len(paths)} videos")
+        self._extractor_subview = "idle"
+        self._switch_tab("extractor")
+        self._render_idle_video_list()
+
+    def _process_single_from_history(self, path: Path) -> None:
+        self._video_paths = [path]
+        self._queue_statuses = {str(path).lower(): "Ready"}
+        self._src_count_var.set("1 video")
+        self._extractor_subview = "idle"
+        self._switch_tab("extractor")
+        self._render_idle_video_list()
+
+    def _retry_failed_videos(self) -> None:
+        unresolved = self._history.get_unresolved_failed_videos(batch_id=self._last_failed_batch_id)
+        if not unresolved:
+            messagebox.showinfo("Retry Failed", "No unresolved failed videos found.", parent=self.root)
+            return
+        paths = [Path(r.source_path) for r in unresolved if Path(r.source_path).is_file()]
+        if not paths:
+            messagebox.showwarning("Sources Offline", "Previously failed video source files are currently unavailable.", parent=self.root)
+            return
+        self._queue_from_tracker(paths, "Retry Failed Only", self._last_failed_batch_id)
+
+    def _check_incomplete_batches_on_launch(self) -> None:
+        try:
+            items = self._history.list_incomplete_batches(limit=3)
+        except Exception:
+            return
+        if not items:
+            return
+        info = items[0]
+        dlg = IncompleteBatchRecoveryDialog(self.root, info)
+        self.root.wait_window(dlg)
+        if dlg.decision == "resume":
+            paths = [Path(p) for p in info.remaining_paths if Path(p).is_file()]
+            if paths:
+                self._queue_from_tracker(paths, "Resume Incomplete Batch", info.batch.batch_id)
+        elif dlg.decision == "details":
+            _BatchDetailsDialog(self.root, info.batch)
+
+    def _tick_timer(self) -> None:
+        if self._is_destroyed:
+            return
+        if self._is_running:
+            self._active_time_var.set(_fmt_hms(self._active_elapsed_sec()))
+            if self._current_eta_sec is not None:
+                self._active_eta_var.set(_fmt_eta(self._current_eta_sec))
+        if not self._is_destroyed and self.root.winfo_exists():
+            if self._tick_after_id is not None:
+                try:
+                    self.root.after_cancel(self._tick_after_id)
+                except Exception:
+                    pass
+            self._tick_after_id = self.root.after(250, self._tick_timer)
 
     def _poll_queue(self) -> None:
+        if self._is_destroyed:
+            return
+        # Drain latest throttled preview frame (drop stale!)
+        latest_prev = None
+        while True:
+            try:
+                latest_prev = self._preview_queue.get_nowait()
+            except queue.Empty:
+                break
+        if latest_prev is not None:
+            rgb_small, _vn, _fi = latest_prev
+            self._active_preview_rgb = rgb_small
+            if self._current_tab == "extractor" and self._extractor_subview == "active":
+                self._render_active_preview()
+
         try:
             while True:
                 kind, payload = self._ui_queue.get_nowait()
-                if kind == "history_refresh":
-                    self._refresh_history_window()
-                elif kind == "progress":
-                    u: ProgressUpdate = payload
-                    frac = max(0.0, min(1.0, float(u.overall_fraction)))
-                    self._overall_fraction = frac
-                    q_pct = u.queue_progress_pct if u.queue_progress_pct > 0 else (frac * 100.0)
-                    s_pct = u.success_rate_pct
-                    self._progress["value"] = q_pct
-                    self._progress_pct_var.set(f"{q_pct:.1f}% / {s_pct:.1f}%")
-                    self._success_pct_var.set(f"{s_pct:.2f}%")
-                    self._status_var.set(u.message)
-                    if u.batch_status:
-                        self._current_batch_status = u.batch_status
-                        self._batch_status_var.set(u.batch_status)
-                    if u.stage == "waiting_drive":
-                        self._drive_wait_kind = u.drive_wait_kind
-                        self._drive_wait_root = u.drive_wait_root
-                        self._drive_warn_var.set(u.drive_wait_message or u.message)
-                        self._drive_banner.grid()
-                    else:
-                        self._drive_banner.grid_remove()
-                    if u.active_duration_sec > 0 or u.sleep_duration_sec > 0 or u.drive_wait_duration_sec > 0:
-                        self._sleep_dur_sec = u.sleep_duration_sec
-                        self._drive_wait_dur_sec = u.drive_wait_duration_sec
-                        self._active_wall_sec = u.wall_duration_sec
-                        self._sleep_dur_var.set(_fmt_hms(u.sleep_duration_sec))
-                        self._drive_wait_dur_var.set(_fmt_hms(u.drive_wait_duration_sec))
-                        self._wall_dur_var.set(_fmt_hms(u.wall_duration_sec))
-                        self._paused_dur_var.set(
-                            f"{_fmt_hms(u.paused_duration_sec)} / {_fmt_hms(u.sleep_duration_sec)} / {_fmt_hms(u.drive_wait_duration_sec)}"
-                        )
-                    if u.current_video_name:
-                        self._cur_video_var.set(_truncate_filename(u.current_video_name))
-                    if u.processing_fps > 0:
-                        self._speed_var.set(f"{u.processing_fps:.1f} FPS")
-                    if u.eta_sec is not None:
-                        self._last_pipeline_eta_sec = float(u.eta_sec)
-                        self._last_eta_mono = time.monotonic()
-
-                    # Phase 8 Live Auto Detection indicators
-                    if u.selected_mode:
-                        self._selected_mode_var.set("Auto Detect" if u.selected_mode == MODE_AUTO else u.selected_mode)
-                    if u.detected_mode:
-                        self._detected_mode_var.set(u.detected_mode)
-                    self._primary_subjects_var.set(str(max(0, int(u.primary_subjects))))
-                    if u.classification_confidence:
-                        conf_txt = (
-                            f"{u.classification_confidence} (Uncertain)"
-                            if u.classification_uncertain and "Uncertain" not in u.classification_confidence
-                            else u.classification_confidence
-                        )
-                        self._confidence_var.set(conf_txt)
-                    if u.current_scene_number > 0:
-                        self._scene_num_var.set(str(u.current_scene_number))
-                    v_pct = max(0.0, min(100.0, float(u.video_fraction) * 100.0))
-                    self._video_prog_pct_var.set(f"{v_pct:.0f}%")
-
-                    total_v = max(u.total_videos, self._batch_total_videos)
-                    completed_v = max(0, min(total_v, int(u.videos_completed)))
-                    failed_v = max(0, int(u.failed_videos))
-                    skipped_v = max(self._batch_skipped_videos, int(u.skipped_videos))
-                    remaining_v = max(0, total_v - completed_v - failed_v)
-                    self._batch_total_videos = total_v
-                    self._batch_videos_completed = completed_v
-                    self._batch_failed_videos = failed_v
-                    self._batch_skipped_videos = skipped_v
-
-                    best_l = max(0, int(u.best_landscape_exported))
-                    best_p = max(0, int(u.best_portrait_exported))
-                    alt_l = max(0, int(u.alt_landscape_exported))
-                    alt_p = max(0, int(u.alt_portrait_exported))
-                    self._batch_best_landscape = best_l
-                    self._batch_best_portrait = best_p
-                    self._batch_alt_landscape = alt_l
-                    self._batch_alt_portrait = alt_p
-                    self._batch_landscape_exported = best_l + alt_l
-                    self._batch_portrait_exported = best_p + alt_p
-
-                    self._total_videos_var.set(f"{total_v:,}")
-                    self._videos_progress_var.set(f"{completed_v} / {total_v}")
-                    self._remaining_videos_var.set(f"{remaining_v:,}")
-                    self._failed_skipped_var.set(f"{failed_v} / {skipped_v}")
-                    self._frames_var.set(f"{u.total_frames_analyzed:,}")
-                    self._selected_var.set(f"{u.total_photos_selected:,}")
-                    self._landscape_exported_var.set(f"{best_l:,} L / {best_p:,} P")
-                    self._portrait_exported_var.set(f"{best_p:,}")
-                    self._best_total_var.set(f"{best_l + best_p:,}")
-                    self._alt_landscape_var.set(f"{alt_l:,}")
-                    self._alt_portrait_var.set(f"{alt_p:,}")
-                    self._alt_total_var.set(f"{alt_l + alt_p:,}")
-                    self._grand_total_exported_var.set(f"{best_l + best_p + alt_l + alt_p:,}")
-                    self._refresh_time_stats()
-                elif kind == "finished":
-                    res_list, batch_id, batch_modes, cancelled_cnt = payload
-                    self._results = res_list
-                    self._all_candidates = [c for r in self._results if r.ok for c in r.all_candidates]
-                    if self._is_paused and self._pause_started_mono is not None:
-                        self._paused_total_sec += max(0.0, time.monotonic() - self._pause_started_mono)
-                        self._pause_started_mono = None
-                    self._is_paused = False
-                    finished_wall = datetime.now()
-                    self._run_finished_wall = finished_wall
-                    self._final_elapsed_sec = self._active_elapsed_sec()
-                    self._final_paused_sec = max(0.0, self._paused_total_sec)
-                    self._final_wall_sec = (
-                        max(0.0, time.monotonic() - self._run_started_mono)
-                        if self._run_started_mono is not None
-                        else (self._final_elapsed_sec + self._final_paused_sec)
-                    )
-                    self._is_running = False
-                    self._was_cancelled = self._cancel_event.is_set()
-                    self._finished_clock_str = _fmt_clock(finished_wall, reference_start=self._run_started_wall)
-
-                    total_v = max(self._batch_total_videos, len(self._results))
-                    completed_v = sum(1 for r in self._results if r.ok)
-                    failed_v = sum(1 for r in self._results if (not r.ok) and r.error != "Cancelled by user")
-                    remaining_v = max(0, total_v - completed_v - failed_v)
-
-                    best_l = sum(
-                        1
-                        for r in self._results
-                        if r.ok
-                        for c in r.best_candidates
-                        if c.exported_path is not None and c.exported_path != c.portrait_exported_path
-                    )
-                    best_p = sum(
-                        1
-                        for r in self._results
-                        if r.ok
-                        for c in r.best_candidates
-                        if c.portrait_exported_path is not None
-                    )
-                    alt_l = sum(
-                        1
-                        for r in self._results
-                        if r.ok
-                        for c in r.alternative_candidates
-                        if c.exported_path is not None and c.exported_path != c.portrait_exported_path
-                    )
-                    alt_p = sum(
-                        1
-                        for r in self._results
-                        if r.ok
-                        for c in r.alternative_candidates
-                        if c.portrait_exported_path is not None
-                    )
-                    grand_tot = best_l + best_p + alt_l + alt_p
-                    frames_total = sum(r.frames_analyzed for r in self._results)
-
-                    self._batch_videos_completed = completed_v
-                    self._batch_failed_videos = failed_v
-                    self._batch_best_landscape = best_l
-                    self._batch_best_portrait = best_p
-                    self._batch_alt_landscape = alt_l
-                    self._batch_alt_portrait = alt_p
-                    self._batch_landscape_exported = best_l + alt_l
-                    self._batch_portrait_exported = best_p + alt_p
-
-                    # Finalize persistent Batch History record with honest completion status
-                    self._drive_banner.grid_remove()
-                    self._last_failed_video_paths = [
-                        r.video_path for r in self._results if (not r.ok) and r.error != "Cancelled by user" and not r.skipped_by_user
-                    ]
-                    if self._was_cancelled:
-                        final_batch_status = BATCH_STATUS_CANCELLED
-                    elif failed_v > 0:
-                        final_batch_status = BATCH_STATUS_COMPLETED_ERRORS
-                    else:
-                        final_batch_status = BATCH_STATUS_COMPLETED_OK
-                    self._batch_status_var.set(final_batch_status)
-
-                    if batch_id:
-                        self._history.update_batch_record(
-                            batch_id,
-                            status=final_batch_status,
-                            finished_at=finished_wall.strftime("%Y-%m-%d %H:%M:%S"),
-                            wall_duration_sec=self._final_wall_sec,
-                            active_duration_sec=self._final_elapsed_sec,
-                            paused_duration_sec=self._final_paused_sec,
-                            sleep_duration_sec=self._sleep_dur_sec,
-                            drive_wait_duration_sec=self._drive_wait_dur_sec,
-                            attempted_videos=completed_v + failed_v,
-                            videos_completed=completed_v,
-                            failed_videos=failed_v,
-                            skipped_videos=self._batch_skipped_videos,
-                            cancelled_videos=cancelled_cnt,
-                            total_frames_analyzed=frames_total,
-                            detected_modes=batch_modes,
-                            best_landscape_count=best_l,
-                            best_portrait_count=best_p,
-                            alt_landscape_count=alt_l,
-                            alt_portrait_count=alt_p,
-                            total_photos_exported=grand_tot,
-                        )
-                        self._refresh_history_window()
-
-                    success_pct = (completed_v / float(total_v) * 100.0) if total_v > 0 else 0.0
-                    queue_pct = ((completed_v + failed_v) / float(total_v) * 100.0) if total_v > 0 else 0.0
-                    self._success_pct_var.set(f"{success_pct:.2f}%")
-
-                    self._total_videos_var.set(f"{total_v:,}")
-                    self._videos_progress_var.set(f"{completed_v} / {total_v}")
-                    self._remaining_videos_var.set(f"{remaining_v:,}")
-                    self._failed_skipped_var.set(f"{failed_v} / {self._batch_skipped_videos}")
-                    self._frames_var.set(f"{frames_total:,}")
-                    self._landscape_exported_var.set(f"{best_l:,} L / {best_p:,} P")
-                    self._portrait_exported_var.set(f"{best_p:,}")
-                    self._best_total_var.set(f"{best_l + best_p:,}")
-                    self._alt_landscape_var.set(f"{alt_l:,}")
-                    self._alt_portrait_var.set(f"{alt_p:,}")
-                    self._alt_total_var.set(f"{alt_l + alt_p:,}")
-                    self._grand_total_exported_var.set(f"{grand_tot:,}")
-
-                    self._start_btn.configure(state="normal")
-                    self._pause_btn.configure(state="disabled", text="Pause")
-                    self._cancel_btn.configure(state="disabled")
-                    has_cands = len(self._all_candidates) > 0
-                    self._gallery_btn.configure(state="normal" if has_cands else "disabled")
-                    index_html = Path(self._output_var.get()) / "Review" / "index.html"
-                    self._html_btn.configure(state="normal" if index_html.is_file() else "disabled")
-
-                    final_pct = 100.0 if not self._was_cancelled else float(self._progress["value"])
-                    self._progress["value"] = final_pct
-                    self._progress_pct_var.set(f"{queue_pct:.0f}% / {success_pct:.1f}%")
-                    if not self._was_cancelled:
-                        self._video_prog_pct_var.set("100%")
-                    self._refresh_time_stats()
-
-                    total_hms = _fmt_hms(self._final_elapsed_sec)
-                    if self._was_cancelled:
-                        self._cur_video_var.set("Cancelled")
-                        self._status_var.set(
-                            f"Cancelled after {total_hms} — {completed_v}/{total_v} video(s) completed, "
-                            f"{best_l + best_p:,} best photos ({best_l:,}L / {best_p:,}P) + {alt_l + alt_p:,} alternatives."
-                        )
-                    elif failed_v > 0:
-                        self._cur_video_var.set(f"{failed_v} Failed")
-                        self._retry_failed_btn.configure(text=f"Retry {failed_v} Failed Videos")
-                        self._retry_failed_btn.pack(side="left", padx=(8, 0))
-                        self._status_var.set(
-                            f"Completed With Errors — {completed_v} of {total_v} videos "
-                            f"processed successfully. {failed_v} videos require retry."
-                        )
-                    else:
-                        self._cur_video_var.set("All Done")
-                        self._status_var.set(
-                            f"Completed Successfully in {total_hms} — {completed_v}/{total_v} video(s), "
-                            f"{frames_total:,} frames analysed, "
-                            f"{best_l + best_p:,} best photos ({best_l:,}L / {best_p:,}P) exported."
-                        )
-                elif kind == "crash":
-                    err_text, batch_id = payload if isinstance(payload, tuple) else (str(payload), self._active_batch_id)
-                    if self._is_paused and self._pause_started_mono is not None:
-                        self._paused_total_sec += max(0.0, time.monotonic() - self._pause_started_mono)
-                        self._pause_started_mono = None
-                    self._is_paused = False
-                    finished_wall = datetime.now()
-                    self._final_elapsed_sec = self._active_elapsed_sec()
-                    self._final_paused_sec = max(0.0, self._paused_total_sec)
-                    self._final_wall_sec = (
-                        max(0.0, time.monotonic() - self._run_started_mono)
-                        if self._run_started_mono is not None
-                        else (self._final_elapsed_sec + self._final_paused_sec)
-                    )
-                    self._finished_clock_str = _fmt_clock(finished_wall, reference_start=self._run_started_wall)
-                    self._is_running = False
-                    self._was_cancelled = True
-                    if batch_id:
-                        self._history.update_batch_record(
-                            batch_id,
-                            status=STATUS_FAILED,
-                            finished_at=finished_wall.strftime("%Y-%m-%d %H:%M:%S"),
-                            wall_duration_sec=self._final_wall_sec,
-                            active_duration_sec=self._final_elapsed_sec,
-                            paused_duration_sec=self._final_paused_sec,
-                        )
-                        self._refresh_history_window()
-                    self._refresh_time_stats()
-                    self._start_btn.configure(state="normal")
-                    self._pause_btn.configure(state="disabled", text="Pause")
-                    self._cancel_btn.configure(state="disabled")
-                    messagebox.showerror("Processing Error", err_text, parent=self.root)
+                if kind == "progress":
+                    self._handle_progress(payload)
+                elif kind == "done":
+                    self._handle_batch_done(*payload)
+                elif kind == "error":
+                    self._handle_batch_error(str(payload))
         except queue.Empty:
             pass
-        self.root.after(100, self._poll_queue)
 
-    def _open_output_folder(self) -> None:
-        out_dir = Path(self._output_var.get())
-        out_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.startfile(str(out_dir))
-        except Exception:
-            webbrowser.open(out_dir.as_uri())
+        if not self._is_destroyed and self.root.winfo_exists():
+            if self._poll_after_id is not None:
+                try:
+                    self.root.after_cancel(self._poll_after_id)
+                except Exception:
+                    pass
+            self._poll_after_id = self.root.after(100, self._poll_queue)
 
-    def _open_contact_sheet(self) -> None:
-        index_html = Path(self._output_var.get()) / "Review" / "index.html"
-        if index_html.is_file():
-            webbrowser.open(index_html.as_uri())
-        else:
-            messagebox.showinfo("Contact Sheet", "No contact sheet found yet. Run processing first.", parent=self.root)
+    def _handle_progress(self, upd: ProgressUpdate) -> None:
+        self._overall_fraction = float(upd.overall_fraction)
+        self._video_fraction = float(upd.video_fraction or 0.0)
+        self._current_eta_sec = upd.eta_sec
 
-    def _open_gallery(self) -> None:
-        if not self._all_candidates:
-            messagebox.showinfo("Review Gallery", "No extracted photographs available yet.", parent=self.root)
-            return
-        ReviewGalleryWindow(
-            self.root,
-            self._all_candidates,
-            output_dir=Path(self._output_var.get()),
-            export_format=self._format_var.get(),
-            jpeg_quality=int(self._jpeg_q_var.get()),
-            output_resolution_mode=self._res_mode_var.get(),
-            export_orientation=self._orientation_var.get(),
-            custom_width=max(64, int(self._custom_w_var.get())),
-            custom_height=max(64, int(self._custom_h_var.get())),
-            subtle_sharpen=bool(self._subtle_sharpen_var.get()),
+        self._active_vid_count_var.set(f"{upd.video_index} of {upd.total_videos}")
+        self._active_vid_name_var.set(upd.current_video_name)
+        pct_v = int(round(max(0.0, min(1.0, self._video_fraction)) * 100))
+        if upd.total_frames_in_video > 0 and pct_v == 0:
+            pct_v = int(round(min(100.0, (upd.frame_in_video / float(upd.total_frames_in_video)) * 100.0)))
+        self._active_vid_pct_var.set(f"{pct_v}%")
+        self._vid_bar.set_value(pct_v / 100.0)
+        self._active_vid_frames_var.set(f"{upd.frame_in_video:,} of {upd.total_frames_in_video:,} frames" if upd.total_frames_in_video else f"{upd.frame_in_video:,} frames")
+        mode_txt = f"Auto Detect · {upd.detected_mode}" if upd.detected_mode else (upd.selected_mode or self._mode_var.get())
+        self._active_vid_mode_var.set(mode_txt)
+
+        bpct = int(round(max(0.0, min(1.0, self._overall_fraction)) * 100))
+        self._active_batch_pct_var.set(f"{bpct}%")
+        self._act_batch_bar.set_value(self._overall_fraction)
+        self._active_completed_var.set(f"{upd.videos_completed} / {upd.total_videos}")
+        self._active_frames_var.set(f"{upd.total_frames_analyzed:,}")
+        self._active_fps_var.set(f"{upd.processing_fps:.1f} FPS")
+        self._active_best_tot_var.set(str(upd.best_landscape_exported + upd.best_portrait_exported))
+        self._active_lp_var.set(f"{upd.best_landscape_exported} / {upd.best_portrait_exported}")
+
+        self._paused_dur_var.set(
+            f"{_fmt_hms(upd.paused_duration_sec)} / {_fmt_hms(upd.sleep_duration_sec)} / {_fmt_hms(upd.drive_wait_duration_sec)}"
+        )
+        self._active_details_txt_var.set(
+            f"Queue Progress: {upd.queue_progress_pct:.1f}%   •   Success Rate: {upd.success_rate_pct:.1f}%   •   "
+            f"Paused: {_fmt_hms(upd.paused_duration_sec)}   •   Sleep: {_fmt_hms(upd.sleep_duration_sec)}   •   "
+            f"Drive Wait: {_fmt_hms(upd.drive_wait_duration_sec)}   •   "
+            f"Alternatives: {upd.alt_landscape_exported}L / {upd.alt_portrait_exported}P   •   "
+            f"Failed: {upd.failed_videos}"
         )
 
+        # Always-visible drive wait alert banner
+        if upd.drive_wait_message:
+            self._drive_alert_var.set(upd.drive_wait_message)
+            if not self._drive_banner_visible:
+                self._drive_banner.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 8))
+                self._drive_banner_visible = True
+            self._active_status_badge_var.set("●  Waiting for drive")
+        elif self._drive_banner_visible:
+            self._drive_banner.grid_forget()
+            self._drive_banner_visible = False
+            self._active_status_badge_var.set("●  Running" if not self._is_paused else "●  Paused")
+
+        # Update queue statuses
+        for vp in self._video_paths:
+            if vp.name == upd.current_video_name:
+                self._active_video_path = vp
+                if self._queue_statuses.get(str(vp).lower()) != "Completed":
+                    self._queue_statuses[str(vp).lower()] = "Processing"
+                break
+        if upd.stage == "video_done":
+            for vp in self._video_paths:
+                if vp.name == upd.current_video_name:
+                    self._queue_statuses[str(vp).lower()] = "Failed" if upd.error_category else "Completed"
+        self._render_active_queue()
+
+    def _handle_batch_done(self, results: list[VideoExtractionResult], master_sheet: Optional[Path], batch_id: str) -> None:
+        self._final_elapsed_sec = self._active_elapsed_sec()
+        self._final_paused_sec = self._current_paused_sec()
+        self._is_running = False
+        self._is_paused = False
+        self._active_video_path = None
+        if self._drive_banner_visible:
+            self._drive_banner.grid_forget()
+            self._drive_banner_visible = False
+
+        self._all_candidates.clear()
+        failed = 0
+        completed = 0
+        for r in results:
+            k = str(r.video_path).lower()
+            if r.error_message:
+                failed += 1
+                self._queue_statuses[k] = "Failed"
+            else:
+                completed += 1
+                self._queue_statuses[k] = "Completed"
+                self._all_candidates.extend(r.best_candidates)
+                self._all_candidates.extend(r.alt_candidates)
+
+        self._last_contact_sheet = master_sheet
+        self._last_failed_count = failed
+        self._last_failed_batch_id = batch_id if failed > 0 else None
+        self._render_active_queue()
+        self._render_idle_video_list()
+
+        if self._cancel_event.is_set():
+            self._active_status_badge_var.set(f"●  Cancelled ({completed}/{len(results)})")
+            self._act_status_lbl.configure(fg=self._palette["warning"])
+        elif failed > 0:
+            self._active_status_badge_var.set(f"●  Completed With Errors — {completed} of {len(results)} succeeded, {failed} failed")
+            self._act_status_lbl.configure(fg=self._palette["danger"])
+        else:
+            self._active_status_badge_var.set(f"●  Completed ({completed} of {len(results)})")
+            self._act_status_lbl.configure(fg=self._palette["success"])
+            self._act_batch_bar.set_value(1.0)
+            self._active_batch_pct_var.set("100%")
+        self._active_eta_var.set("00:00:00")
+        self._refresh_footer()
+
+    def _handle_batch_error(self, err: str) -> None:
+        self._final_elapsed_sec = self._active_elapsed_sec()
+        self._final_paused_sec = self._current_paused_sec()
+        self._is_running = False
+        self._is_paused = False
+        self._active_status_badge_var.set(f"●  Error: {err}")
+        self._act_status_lbl.configure(fg=self._palette["danger"])
+        self._refresh_footer()
+
     def _on_close(self) -> None:
-        if self._worker and self._worker.is_alive():
-            if not messagebox.askyesno("Quit", "Processing is running. Cancel and close FramePick AI?", parent=self.root):
+        if self._is_running:
+            if not messagebox.askyesno("Quit FramePick AI", "A processing batch is running. Cancel and close?", parent=self.root):
                 return
             self._cancel_event.set()
             self._pause_event.clear()
-            self._drive_wait_ctrl.request_cancel()
+        self.shutdown()
         self.root.destroy()
+
+    def shutdown(self) -> None:
+        self._is_destroyed = True
+        self._cancel_event.set()
+        self._pause_event.clear()
+        for aid in (self._poll_after_id, self._tick_after_id):
+            if aid is not None:
+                try:
+                    self.root.after_cancel(aid)
+                except Exception:
+                    pass
+        self._poll_after_id = None
+        self._tick_after_id = None
+        self._thumb_loader.close()
+        for view in (self._enhancer_window, self._tracker_window, self._history_window, self._gallery_view):
+            if view is not None:
+                try:
+                    view.shutdown()
+                except Exception:
+                    pass
 
     def run(self) -> None:
         self.root.mainloop()
-

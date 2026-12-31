@@ -1,32 +1,27 @@
-"""Video Processing Tracker window, Folder Status Dashboard, and Incomplete Batch Recovery dialog.
+"""Obsidian Studio Video Processing Tracker view & compatible Toplevel wrapper.
 
-100% local & offline. Compact dark-themed Tkinter UI designed to fit comfortably on laptop screens.
+Matches reference 03-Video-Tracker.png: Donut progress ring KPI strip with expandable
+Details drawer (secondary statuses + selected row paths/failure reason), searchable
+and filterable sortable paginated table with thumbnails & row actions, and recovery actions.
 """
 
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
 
-from framepick.gui.theme import (
-    ACCENT,
-    BG_INPUT,
-    BG_PANEL,
-    BG_ROOT,
-    BORDER,
-    DANGER,
-    FG_DIM,
-    FG_MUTED,
-    FG_TEXT,
-    SUCCESS,
-    WARNING,
-    enable_dark_titlebar,
-    get_theme_palette,
+from framepick.gui.icons import get_icon
+from framepick.gui.theme import enable_dark_titlebar, get_theme_palette
+from framepick.gui.widgets import (
+    DonutProgressRing,
+    LazyThumbLoader,
+    ScrollableFrame,
+    StudioButton,
+    StudioCard,
 )
 from framepick.history import IncompleteBatchInfo, ProcessingHistoryStore
 from framepick.video_tracker import (
@@ -47,31 +42,31 @@ from framepick.video_tracker import (
 )
 
 
-def _fmt_hms(sec: Optional[float]) -> str:
-    if sec is None or sec < 0:
-        return "--:--:--"
-    total = int(sec)
+def _fmt_dur(sec: float) -> str:
+    if sec <= 0:
+        return "—"
+    total = int(round(sec))
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
-    return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
 
 
-def _open_path(parent: tk.Misc, path: str | Path, select_file: bool = False) -> None:
-    p = Path(path)
-    if select_file and p.is_file() and sys.platform == "win32":
-        try:
-            subprocess.Popen(["explorer", "/select,", str(p)])
-            return
-        except Exception:
-            pass
-    target = p if p.is_dir() else p.parent
-    if not target.exists():
-        messagebox.showinfo("Location Not Found", f"Path does not exist:\n{target}", parent=parent)
-        return
-    try:
-        os.startfile(str(target))
-    except Exception as exc:
-        messagebox.showerror("Cannot Open Folder", str(exc), parent=parent)
+def _status_color(status: str, p: dict[str, str]) -> str:
+    if status == TRK_COMPLETED:
+        return p["success"]
+    if status == TRK_PROCESSING:
+        return p["accent_fg"]
+    if status in (TRK_FAILED, TRK_MISSING_SOURCE):
+        return p["danger"]
+    if status in (TRK_INTERRUPTED, TRK_MISSING_EXPORTS, TRK_PARTIAL_EXPORTS):
+        return p["warning"]
+    return p["fg_muted"]
+
+
+def _status_label(status: str) -> str:
+    if status == TRK_PENDING:
+        return "Unprocessed"
+    return status
 
 
 class IncompleteBatchRecoveryDialog(tk.Toplevel):
@@ -88,7 +83,7 @@ class IncompleteBatchRecoveryDialog(tk.Toplevel):
         enable_dark_titlebar(self, caption_hex=p["bg_header"])
 
         self.info = info
-        self.decision: str = "ignore"  # "resume", "details", "ignore"
+        self.decision: str = "ignore"
 
         outer = ttk.Frame(self, padding=16)
         outer.pack(fill="both", expand=True)
@@ -159,39 +154,570 @@ class IncompleteBatchRecoveryDialog(tk.Toplevel):
         self.destroy()
 
 
+class VideoTrackerView(tk.Frame):
+    """Embedded Obsidian Studio Video Tracker matching reference 03-Video-Tracker.png."""
+
+    FILTER_OPTIONS = ("All statuses",) + ALL_TRACKER_STATUSES
+    PAGE_SIZE = 10
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        history_store: ProcessingHistoryStore,
+        *,
+        initial_paths: Optional[list[Path]] = None,
+        batch_id: Optional[str] = None,
+        active_video_path: Optional[Path] = None,
+        on_queue_videos: Optional[Callable[[list[Path], str, Optional[str]], None]] = None,
+        on_open_history: Optional[Callable[[], None]] = None,
+        on_footer_update: Optional[Callable[[], None]] = None,
+        embedded: bool = True,
+    ) -> None:
+        p = get_theme_palette()
+        super().__init__(master, bg=p["bg_root"], bd=0, highlightthickness=0)
+        self._palette = p
+        self._history = history_store
+        self._engine = VideoTrackerEngine(history_store)
+        self._source_paths: list[Path] = list(initial_paths or [])
+        self._batch_id = batch_id
+        self._active_video_path = active_video_path
+        self._on_queue_videos = on_queue_videos
+        self._on_open_history = on_open_history
+        self._on_footer_update = on_footer_update
+        self._embedded = embedded
+        self._thumb_loader = LazyThumbLoader(self, max_entries=100)
+
+        self._summary: FolderTrackerSummary = FolderTrackerSummary()
+        self._filtered_entries: list[VideoTrackerEntry] = []
+        self._selected_keys: set[str] = set()
+        self._active_entry: Optional[VideoTrackerEntry] = None
+        self._sort_col = "filename"
+        self._sort_desc = False
+        self._page = 0
+        self._details_open = False
+        self._show_all_history = not bool(self._source_paths)
+
+        self._search_var = tk.StringVar(value="")
+        self._status_filter_var = tk.StringVar(value="All statuses")
+        self._folder_crumb_var = tk.StringVar(value="All historical videos")
+        self._kpi_main_var = tk.StringVar(value="0 of 0 completed")
+        self._kpi_rem_var = tk.StringVar(value="0 remaining")
+        self._cnt_completed = tk.StringVar(value="0")
+        self._cnt_failed = tk.StringVar(value="0")
+        self._cnt_interrupted = tk.StringVar(value="0")
+        self._cnt_pending = tk.StringVar(value="0")
+        self._page_info_var = tk.StringVar(value="Showing 0 videos")
+        self._details_text_var = tk.StringVar(value="")
+
+        self._build_ui()
+        self._search_var.trace_add("write", lambda *_: self._apply_filter_reset_page())
+        self.refresh_data()
+
+    def _entry_key(self, e: VideoTrackerEntry) -> str:
+        return str(e.video_path).lower()
+
+    def _build_ui(self) -> None:
+        p = self._palette
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+
+        # ---- Top bar ----
+        top = tk.Frame(self, bg=p["bg_root"])
+        top.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 8))
+        top.columnconfigure(1, weight=1)
+        self._top = top
+
+        title_blk = tk.Frame(top, bg=p["bg_root"])
+        title_blk.grid(row=0, column=0, sticky="w")
+        self._title_blk = title_blk
+        self._title_lbl = tk.Label(title_blk, text="Video Tracker", bg=p["bg_root"], fg=p["fg_text"], font=("Segoe UI", 15, "bold"))
+        self._title_lbl.pack(anchor="w")
+        crumb_row = tk.Frame(title_blk, bg=p["bg_root"])
+        crumb_row.pack(anchor="w")
+        self._crumb_row = crumb_row
+        self._crumb_icon = tk.Label(crumb_row, bg=p["bg_root"], image=get_icon("folder", 14, p["fg_muted"], master=self))
+        self._crumb_icon.pack(side="left", padx=(0, 6))
+        self._crumb_lbl = tk.Label(crumb_row, textvariable=self._folder_crumb_var, bg=p["bg_root"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._crumb_lbl.pack(side="left")
+
+        right_actions = tk.Frame(top, bg=p["bg_root"])
+        right_actions.grid(row=0, column=2, sticky="e")
+        self._right_actions = right_actions
+        self._show_all_btn = StudioButton(right_actions, text="Show all history", variant="link", font=("Segoe UI", 9), pady=5, command=self._toggle_all_history)
+        self._show_all_btn.pack(side="left", padx=(0, 8))
+        self._refresh_btn = StudioButton(right_actions, icon="refresh", icon_size=15, padx=8, pady=6, command=self.refresh_data)
+        self._refresh_btn.pack(side="left", padx=(0, 8))
+        self._scan_btn = StudioButton(right_actions, text="Scan folder", icon="folder", icon_size=14, pady=6, padx=12, command=self._scan_folder)
+        self._scan_btn.pack(side="left")
+
+        # ---- KPI card with Donut Ring ----
+        kpi_card = StudioCard(self)
+        kpi_card.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 10))
+        kpi_card.columnconfigure(0, weight=1)
+        self._kpi_card = kpi_card
+
+        kr = tk.Frame(kpi_card, bg=p["bg_panel"])
+        kr.grid(row=0, column=0, sticky="ew", padx=18, pady=12)
+        kr.columnconfigure(1, weight=2)
+        kr.columnconfigure(3, weight=1)
+        kr.columnconfigure(5, weight=1)
+        kr.columnconfigure(7, weight=1)
+        kr.columnconfigure(9, weight=1)
+        self._kr = kr
+
+        self._donut = DonutProgressRing(kr, size=62, thickness=6)
+        self._donut.grid(row=0, column=0, padx=(0, 16))
+
+        main_kpi = tk.Frame(kr, bg=p["bg_panel"])
+        main_kpi.grid(row=0, column=1, sticky="w")
+        self._main_kpi = main_kpi
+        self._kpi_main_lbl = tk.Label(main_kpi, textvariable=self._kpi_main_var, bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 12, "bold"))
+        self._kpi_main_lbl.pack(anchor="w")
+        self._kpi_rem_lbl = tk.Label(main_kpi, textvariable=self._kpi_rem_var, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._kpi_rem_lbl.pack(anchor="w")
+
+        self._k_seps: list[tk.Frame] = []
+        self._k_items: list[tuple[tk.Frame, tk.Label, tk.Label, tk.Label, str, str]] = []
+        kpi_defs = (
+            (2, 3, "check_circle", "success", "Completed", self._cnt_completed),
+            (4, 5, "alert_circle", "danger", "Failed", self._cnt_failed),
+            (6, 7, "pause_circle", "warning", "Interrupted", self._cnt_interrupted),
+            (8, 9, "clock_circle", "fg_muted", "Unprocessed", self._cnt_pending),
+        )
+        for scol, col, icon_name, ckey, label, var in kpi_defs:
+            sep = tk.Frame(kr, width=1, height=40, bg=p["border"])
+            sep.grid(row=0, column=scol, padx=14, sticky="ns")
+            self._k_seps.append(sep)
+            box = tk.Frame(kr, bg=p["bg_panel"])
+            box.grid(row=0, column=col, sticky="w")
+            ic = tk.Label(box, bg=p["bg_panel"], image=get_icon(icon_name, 20, p[ckey], master=self))
+            ic.grid(row=0, column=0, rowspan=2, padx=(0, 10))
+            tl = tk.Label(box, text=label, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+            tl.grid(row=0, column=1, sticky="w")
+            vl = tk.Label(box, textvariable=var, bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 15, "bold"))
+            vl.grid(row=1, column=1, sticky="w")
+            self._k_items.append((box, ic, tl, vl, icon_name, ckey))
+
+        self._details_btn = StudioButton(kr, text="Details", variant="ghost", icon_right="chevron_right", icon_size=14, command=self._toggle_details)
+        self._details_btn.grid(row=0, column=10, sticky="e", padx=(10, 0))
+
+        self._details_drawer = tk.Frame(kpi_card, bg=p["bg_tile"], highlightbackground=p["border"], highlightthickness=1)
+        self._details_lbl = tk.Label(self._details_drawer, textvariable=self._details_text_var, bg=p["bg_tile"], fg=p["fg_muted"], font=("Segoe UI", 9), justify="left", anchor="w", wraplength=1200)
+        self._details_lbl.pack(fill="x", padx=14, pady=8)
+
+        # ---- Table card ----
+        table_card = StudioCard(self)
+        table_card.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 6))
+        table_card.columnconfigure(0, weight=1)
+        table_card.rowconfigure(2, weight=1)
+        self._table_card = table_card
+
+        toolbar = tk.Frame(table_card, bg=p["bg_panel"])
+        toolbar.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
+        toolbar.columnconfigure(2, weight=1)
+        self._toolbar = toolbar
+
+        srch_wrap = tk.Frame(toolbar, bg=p["bg_input"], highlightbackground=p["border"], highlightthickness=1)
+        srch_wrap.grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self._srch_wrap = srch_wrap
+        self._srch_icon = tk.Label(srch_wrap, bg=p["bg_input"], image=get_icon("search", 14, p["fg_muted"], master=self))
+        self._srch_icon.pack(side="left", padx=(8, 4))
+        self._search_entry = tk.Entry(srch_wrap, textvariable=self._search_var, bg=p["bg_input"], fg=p["fg_text"], insertbackground=p["fg_text"], relief="flat", width=26, font=("Segoe UI", 9))
+        self._search_entry.pack(side="left", padx=(0, 8), pady=5)
+
+        self._status_cb = ttk.Combobox(toolbar, textvariable=self._status_filter_var, values=list(self.FILTER_OPTIONS), state="readonly", width=20)
+        self._status_cb.grid(row=0, column=1, sticky="w")
+        self._status_cb.bind("<<ComboboxSelected>>", lambda _e: self._apply_filter_reset_page())
+
+        self._export_btn = StudioButton(toolbar, text="Export status report", icon="download", icon_size=14, pady=5, padx=12, command=self._export_csv)
+        self._export_btn.grid(row=0, column=3, sticky="e", padx=(0, 6))
+        self._more_btn = StudioButton(toolbar, icon="dots", icon_size=15, padx=8, pady=5, command=self._show_bulk_menu)
+        self._more_btn.grid(row=0, column=4, sticky="e")
+
+        # Column header strip
+        hdr = tk.Frame(table_card, bg=p["bg_tile"], highlightbackground=p["border"], highlightthickness=1)
+        hdr.grid(row=1, column=0, sticky="ew", padx=1)
+        self._hdr = hdr
+        self._hdr_labels: list[tk.Widget] = []
+        col_specs = [
+            (0, "", 36, 0, "center", None),
+            (1, "Video", 240, 0, "w", "filename"),
+            (2, "Duration", 84, 8, "center", "duration"),
+            (3, "Size", 80, 7, "center", "size"),
+            (4, "Status", 155, 15, "w", "status"),
+            (5, "Mode", 130, 13, "w", "mode"),
+            (6, "Best L / P", 92, 9, "center", "best"),
+            (7, "Alt", 58, 5, "center", "alt"),
+            (8, "Total", 66, 6, "center", "total"),
+            (9, "", 40, 0, "center", None),
+        ]
+        for ci, txt, minw, cw, anc, skey in col_specs:
+            if ci == 1:
+                hdr.columnconfigure(ci, weight=1, minsize=minw)
+            else:
+                hdr.columnconfigure(ci, minsize=minw)
+            if ci == 0:
+                chk = tk.Label(hdr, bg=p["bg_tile"], image=get_icon("checkbox_off", 16, p["fg_dim"], master=self), cursor="hand2")
+                chk.grid(row=0, column=ci, pady=8)
+                chk.bind("<ButtonRelease-1>", lambda _e: self._toggle_select_all_page())
+                self._hdr_labels.append(chk)
+                continue
+            lbl = tk.Label(hdr, text=txt, bg=p["bg_tile"], fg=p["fg_muted"], font=("Segoe UI", 9, "bold"), anchor=anc, width=cw if cw else 0, cursor="hand2" if skey else "arrow")
+            lbl.grid(row=0, column=ci, sticky="ew", padx=5, pady=8)
+            if skey:
+                lbl.bind("<ButtonRelease-1>", lambda _e, k=skey: self._sort_by(k))
+            self._hdr_labels.append(lbl)
+
+        self._rows_scroll = ScrollableFrame(table_card, bg_key="bg_panel")
+        self._rows_scroll.grid(row=2, column=0, sticky="nsew")
+
+        # Pagination footer
+        pag = tk.Frame(table_card, bg=p["bg_panel"])
+        pag.grid(row=3, column=0, sticky="ew", padx=14, pady=8)
+        self._pag = pag
+        self._page_lbl = tk.Label(pag, textvariable=self._page_info_var, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._page_lbl.pack(side="left")
+        self._next_page_btn = StudioButton(pag, icon="chevron_right", icon_size=14, padx=7, pady=4, command=lambda: self._step_page(1))
+        self._next_page_btn.pack(side="right")
+        self._prev_page_btn = StudioButton(pag, icon="chevron_left", icon_size=14, padx=7, pady=4, command=lambda: self._step_page(-1))
+        self._prev_page_btn.pack(side="right", padx=(0, 6))
+
+        if not self._embedded:
+            ft = tk.Frame(self, bg=p["bg_header"], highlightbackground=p["border"], highlightthickness=1)
+            ft.grid(row=3, column=0, sticky="ew")
+            self._local_ft = ft
+            self.build_footer_buttons(ft)
+
+    def build_footer_buttons(self, container: tk.Frame) -> None:
+        rem = self._summary.remaining_unique
+        btn_int = StudioButton(container, text="Resume interrupted", pady=7, padx=14, command=self._resume_interrupted)
+        btn_int.pack(side="left", padx=(0, 8))
+        btn_fail = StudioButton(container, text="Retry failed only", icon="refresh", icon_size=14, pady=7, padx=14, command=self._retry_failed_only)
+        btn_fail.pack(side="left", padx=(0, 8))
+        btn_rem = StudioButton(container, text=f"Process remaining ({rem})", variant="primary", icon="play", icon_size=13, pady=7, padx=16, command=self._process_remaining)
+        btn_rem.pack(side="left")
+
+    def apply_theme(self, p: Optional[dict[str, str]] = None) -> None:
+        pal = p or get_theme_palette()
+        self._palette = pal
+        self.configure(bg=pal["bg_root"])
+        for frm in (self._top, self._title_blk, self._crumb_row, self._right_actions):
+            frm.configure(bg=pal["bg_root"])
+        self._title_lbl.configure(bg=pal["bg_root"], fg=pal["fg_text"])
+        self._crumb_lbl.configure(bg=pal["bg_root"], fg=pal["fg_muted"])
+        self._crumb_icon.configure(bg=pal["bg_root"], image=get_icon("folder", 14, pal["fg_muted"], master=self))
+        for card in (self._kpi_card, self._table_card):
+            card.apply_theme(pal)
+        for frm in (self._kr, self._main_kpi, self._toolbar, self._pag):
+            frm.configure(bg=pal["bg_panel"])
+        self._kpi_main_lbl.configure(bg=pal["bg_panel"], fg=pal["fg_text"])
+        self._kpi_rem_lbl.configure(bg=pal["bg_panel"], fg=pal["fg_muted"])
+        self._donut.apply_theme(pal)
+        for sep in self._k_seps:
+            sep.configure(bg=pal["border"])
+        for box, ic, tl, vl, icon_name, ckey in self._k_items:
+            box.configure(bg=pal["bg_panel"])
+            ic.configure(bg=pal["bg_panel"], image=get_icon(icon_name, 20, pal[ckey], master=self))
+            tl.configure(bg=pal["bg_panel"], fg=pal["fg_muted"])
+            vl.configure(bg=pal["bg_panel"], fg=pal["fg_text"])
+        self._details_drawer.configure(bg=pal["bg_tile"], highlightbackground=pal["border"])
+        self._details_lbl.configure(bg=pal["bg_tile"], fg=pal["fg_muted"])
+        self._srch_wrap.configure(bg=pal["bg_input"], highlightbackground=pal["border"])
+        self._srch_icon.configure(bg=pal["bg_input"], image=get_icon("search", 14, pal["fg_muted"], master=self))
+        self._search_entry.configure(bg=pal["bg_input"], fg=pal["fg_text"], insertbackground=pal["fg_text"])
+        self._hdr.configure(bg=pal["bg_tile"], highlightbackground=pal["border"])
+        for w in self._hdr_labels:
+            w.configure(bg=pal["bg_tile"])
+            if isinstance(w, tk.Label) and w.cget("text"):
+                w.configure(fg=pal["fg_muted"])
+        self._page_lbl.configure(bg=pal["bg_panel"], fg=pal["fg_muted"])
+        self._rows_scroll.apply_theme(pal)
+        for btn in (self._show_all_btn, self._refresh_btn, self._scan_btn, self._details_btn, self._export_btn, self._more_btn, self._prev_page_btn, self._next_page_btn):
+            btn.apply_theme(pal)
+        self._render_rows()
+
+    def set_source_paths(self, paths: list[Path], *, batch_id: Optional[str] = None, active_video_path: Optional[Path] = None) -> None:
+        self._source_paths = list(paths)
+        self._batch_id = batch_id
+        self._active_video_path = active_video_path
+        self._show_all_history = not bool(paths)
+        self.refresh_data()
+
+    def _toggle_all_history(self) -> None:
+        self._show_all_history = not self._show_all_history
+        self._show_all_btn.configure_btn(text="Show current folder" if self._show_all_history and self._source_paths else "Show all history")
+        self.refresh_data()
+
+    def _scan_folder(self) -> None:
+        d = filedialog.askdirectory(parent=self.winfo_toplevel(), title="Select Folder to Scan")
+        if not d:
+            return
+        from framepick.pipeline import discover_videos
+        vids = discover_videos([d])
+        self._source_paths = vids
+        self._show_all_history = False
+        self._show_all_btn.configure_btn(text="Show all history")
+        self._folder_crumb_var.set(str(d))
+        self.refresh_data()
+
+    def refresh_data(self) -> None:
+        if self._show_all_history or not self._source_paths:
+            self._summary = self._engine.analyze_from_history(active_video_path=self._active_video_path)
+            if not self._source_paths:
+                self._folder_crumb_var.set("All historical videos")
+        else:
+            self._summary = self._engine.analyze_paths(
+                self._source_paths,
+                active_video_path=self._active_video_path,
+            )
+            parent = self._source_paths[0].parent
+            self._folder_crumb_var.set(f"{parent.parent.name}  /  {parent.name}" if parent.parent.name else str(parent))
+
+        s = self._summary
+        pct = (s.completed / float(s.total_unique) * 100.0) if s.total_unique > 0 else 0.0
+        self._donut.set_percent(pct)
+        self._kpi_main_var.set(f"{s.completed} of {s.total_unique} completed")
+        self._kpi_rem_var.set(f"{s.remaining_unique} remaining")
+        self._cnt_completed.set(str(s.completed))
+        self._cnt_failed.set(str(s.failed))
+        self._cnt_interrupted.set(str(s.interrupted))
+        self._cnt_pending.set(str(s.never_processed))
+        self._update_details_text()
+        self._apply_filter_reset_page()
+        if self._on_footer_update is not None:
+            self._on_footer_update()
+
+    def _update_details_text(self) -> None:
+        s = self._summary
+        lines = [
+            f"Unique: {s.total_unique}   •   Currently processing: {s.currently_processing}   •   "
+            f"Missing source: {s.missing_source}   •   Missing/partial exports: {s.missing_or_partial_exports}   •   "
+            f"Cancelled: {s.cancelled}   •   Est. remaining: {_fmt_dur(s.estimated_remaining_sec)}"
+        ]
+        if self._active_entry is not None:
+            e = self._active_entry
+            lines.append(f"Selected: {e.filename}   |   Source: {e.video_path}   |   Output: {e.output_location or '—'}")
+            if e.failure_reason:
+                lines.append(f"Failure reason: {e.failure_reason}")
+        self._details_text_var.set("\n".join(lines))
+
+    def _toggle_details(self) -> None:
+        self._details_open = not self._details_open
+        if self._details_open:
+            self._details_drawer.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
+            self._details_btn.configure_btn(icon_right="chevron_down")
+            self._update_details_text()
+        else:
+            self._details_drawer.grid_remove()
+            self._details_btn.configure_btn(icon_right="chevron_right")
+
+    def _apply_filter_reset_page(self) -> None:
+        self._page = 0
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        q = self._search_var.get().strip().lower()
+        st_f = self._status_filter_var.get()
+        items = list(self._summary.entries)
+        if st_f and st_f != "All statuses":
+            items = [e for e in items if e.status == st_f]
+        if q:
+            items = [e for e in items if q in e.filename.lower() or q in e.source_folder.lower() or q in e.status.lower()]
+        key_fn = {
+            "filename": lambda e: e.filename.lower(),
+            "duration": lambda e: e.duration_sec,
+            "size": lambda e: e.file_size_bytes,
+            "status": lambda e: e.status.lower(),
+            "mode": lambda e: e.photography_mode.lower(),
+            "best": lambda e: e.best_landscape + e.best_portrait,
+            "alt": lambda e: e.alt_photos,
+            "total": lambda e: e.total_exported,
+        }.get(self._sort_col, lambda e: e.filename.lower())
+        items.sort(key=key_fn, reverse=self._sort_desc)
+        self._filtered_entries = items
+        self._render_rows()
+
+    def _sort_by(self, col: str) -> None:
+        if self._sort_col == col:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_col = col
+            self._sort_desc = False
+        self._apply_filter()
+
+    def _step_page(self, delta: int) -> None:
+        max_page = max(0, (len(self._filtered_entries) - 1) // self.PAGE_SIZE)
+        self._page = max(0, min(max_page, self._page + delta))
+        self._render_rows()
+
+    def _toggle_select_all_page(self) -> None:
+        start = self._page * self.PAGE_SIZE
+        slice_e = self._filtered_entries[start:start + self.PAGE_SIZE]
+        all_sel = slice_e and all(self._entry_key(e) in self._selected_keys for e in slice_e)
+        for e in slice_e:
+            if all_sel:
+                self._selected_keys.discard(self._entry_key(e))
+            else:
+                self._selected_keys.add(self._entry_key(e))
+        self._render_rows()
+
+    def _render_rows(self) -> None:
+        p = self._palette
+        inner = self._rows_scroll.inner
+        for child in inner.winfo_children():
+            child.destroy()
+
+        total = len(self._filtered_entries)
+        if total == 0:
+            self._page_info_var.set("Showing 0 videos")
+            tk.Label(inner, text="No videos match the current filter. Click 'Scan folder' or clear filters.", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 10), pady=40).pack()
+            return
+
+        start = self._page * self.PAGE_SIZE
+        end = min(total, start + self.PAGE_SIZE)
+        self._page_info_var.set(f"Showing {start + 1}–{end} of {total} videos")
+        self._thumb_loader.cancel_pending()
+
+        for row_idx, entry in enumerate(self._filtered_entries[start:end]):
+            key = self._entry_key(entry)
+            is_sel = key in self._selected_keys
+            is_act = self._active_entry is not None and self._entry_key(self._active_entry) == key
+            bg = p["bg_selected"] if is_act else p["bg_panel"]
+
+            rf = tk.Frame(inner, bg=bg, cursor="hand2")
+            rf.pack(fill="x")
+            rf.columnconfigure(1, weight=1, minsize=240)
+            for ci, minw in ((0, 36), (2, 84), (3, 80), (4, 155), (5, 130), (6, 92), (7, 58), (8, 66), (9, 40)):
+                rf.columnconfigure(ci, minsize=minw)
+
+            chk = tk.Label(rf, bg=bg, image=get_icon("checkbox_on" if is_sel else "checkbox_off", 16, p["accent"] if is_sel else p["fg_dim"], master=self), cursor="hand2")
+            chk.grid(row=0, column=0, padx=6, pady=8)
+            chk.bind("<ButtonRelease-1>", lambda _e, k=key: self._toggle_row_check(k))
+
+            vid_cell = tk.Frame(rf, bg=bg)
+            vid_cell.grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+            t_lbl = tk.Label(vid_cell, bg=bg, bd=0)
+            t_lbl.pack(side="left", padx=(0, 12))
+
+            def _apply(ph: ImageTk.PhotoImage, tl=t_lbl) -> None:
+                try:
+                    if tl.winfo_exists():
+                        tl.configure(image=ph)
+                        tl._img_ref = ph  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+            thumb_src = entry.exported_files[0] if (entry.exported_files and Path(entry.exported_files[0]).is_file()) else entry.video_path
+            is_vid = thumb_src == entry.video_path
+            t_ph = self._thumb_loader.request(thumb_src, 92, 48, _apply, is_video=is_vid, radius=5)
+            t_lbl.configure(image=t_ph)
+            tk.Label(vid_cell, text=entry.filename, bg=bg, fg=p["fg_text"], font=("Segoe UI", 9, "bold"), anchor="w").pack(side="left")
+
+            tk.Label(rf, text=_fmt_dur(entry.duration_sec), bg=bg, fg=p["fg_muted"], font=("Segoe UI", 9), width=8).grid(row=0, column=2, padx=5)
+            tk.Label(rf, text=f"{entry.file_size_mb:.0f} MB" if entry.file_size_mb >= 1 else "—", bg=bg, fg=p["fg_muted"], font=("Segoe UI", 9), width=7).grid(row=0, column=3, padx=5)
+
+            st_col = _status_color(entry.status, p)
+            st_lbl = tk.Label(rf, text=f"●  {_status_label(entry.status)}", bg=bg, fg=st_col, font=("Segoe UI", 9, "bold"), anchor="w", width=15)
+            st_lbl.grid(row=0, column=4, sticky="w", padx=5)
+
+            m_txt = entry.photography_mode or "—"
+            if m_txt.startswith("Auto Detect"):
+                m_txt = "Auto Detect"
+            tk.Label(rf, text=m_txt, bg=bg, fg=p["fg_muted"], font=("Segoe UI", 9), anchor="w", width=13).grid(row=0, column=5, sticky="w", padx=5)
+            best_txt = f"{entry.best_landscape} / {entry.best_portrait}" if (entry.best_landscape or entry.best_portrait) else "—"
+            tk.Label(rf, text=best_txt, bg=bg, fg=p["fg_text"] if best_txt != "—" else p["fg_dim"], font=("Segoe UI", 9), width=9).grid(row=0, column=6, padx=5)
+            tk.Label(rf, text=str(entry.alt_photos) if entry.alt_photos else "—", bg=bg, fg=p["fg_muted"], font=("Segoe UI", 9), width=5).grid(row=0, column=7, padx=5)
+            tk.Label(rf, text=str(entry.total_exported) if entry.total_exported else "—", bg=bg, fg=p["fg_text"] if entry.total_exported else p["fg_dim"], font=("Segoe UI", 9, "bold"), width=6).grid(row=0, column=8, padx=5)
+
+            menu_lbl = tk.Label(rf, bg=bg, image=get_icon("dots", 16, p["fg_muted"], master=self), cursor="hand2")
+            menu_lbl.grid(row=0, column=9, padx=6)
+            menu_lbl.bind("<ButtonRelease-1>", lambda e, ent=entry: self._show_row_menu(e, ent))
+
+            for w in (rf, vid_cell, st_lbl):
+                w.bind("<ButtonRelease-1>", lambda _e, ent=entry: self._select_active_entry(ent))
+
+            tk.Frame(inner, height=1, bg=p["border"]).pack(fill="x", padx=10)
+
+    def _toggle_row_check(self, key: str) -> None:
+        if key in self._selected_keys:
+            self._selected_keys.discard(key)
+        else:
+            self._selected_keys.add(key)
+        self._render_rows()
+
+    def _select_active_entry(self, entry: VideoTrackerEntry) -> None:
+        self._active_entry = entry
+        self._update_details_text()
+        self._render_rows()
+
+    def _show_row_menu(self, event: tk.Event, entry: VideoTrackerEntry) -> None:
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="Open source location", command=lambda: self._open_path(entry.video_path.parent))
+        m.add_command(label="Open output folder", command=lambda: self._open_path(Path(entry.output_location)) if entry.output_location else None)
+        m.add_separator()
+        m.add_command(label="Retry / Reprocess video", command=lambda: self._queue([entry.video_path], "Reprocess Selected", self._batch_id))
+        if entry.failure_reason:
+            m.add_command(label="Show failure reason", command=lambda: messagebox.showinfo(entry.filename, entry.failure_reason, parent=self.winfo_toplevel()))
+        m.tk_popup(event.x_root, event.y_root)
+
+    def _show_bulk_menu(self) -> None:
+        m = tk.Menu(self, tearoff=0)
+        sel_paths = [e.video_path for e in self._summary.entries if self._entry_key(e) in self._selected_keys]
+        m.add_command(label=f"Retry selected ({len(sel_paths)})", command=lambda: self._queue(sel_paths, "Retry Selected", self._batch_id) if sel_paths else None)
+        m.add_command(label="Review missing exports", command=lambda: (self._status_filter_var.set(TRK_MISSING_EXPORTS), self._apply_filter_reset_page()))
+        m.add_command(label="View completed videos", command=lambda: (self._status_filter_var.set(TRK_COMPLETED), self._apply_filter_reset_page()))
+        bx = self._more_btn.winfo_rootx()
+        by = self._more_btn.winfo_rooty() + self._more_btn.winfo_height()
+        m.tk_popup(bx, by)
+
+    def _open_path(self, path: Path) -> None:
+        if not path.exists():
+            messagebox.showwarning("Not Found", f"Path does not exist:\n{path}", parent=self.winfo_toplevel())
+            return
+        try:
+            os.startfile(str(path))
+        except Exception:
+            webbrowser.open(path.as_uri())
+
+    def _export_csv(self) -> None:
+        dest = filedialog.asksaveasfilename(
+            parent=self.winfo_toplevel(),
+            title="Export Video Tracker Status Report",
+            defaultextension=".csv",
+            initialfile="video_tracker_status.csv",
+            filetypes=[("CSV files", "*.csv")],
+        )
+        if not dest:
+            return
+        export_status_csv(self._filtered_entries, Path(dest))
+        messagebox.showinfo("Exported", f"Status report saved to:\n{dest}", parent=self.winfo_toplevel())
+
+    def _queue(self, paths: list[Path], reason: str, parent_batch_id: Optional[str]) -> None:
+        existing = [p for p in paths if p.is_file()]
+        if not existing:
+            messagebox.showinfo("No Videos Available", "No accessible source video files match this action.", parent=self.winfo_toplevel())
+            return
+        if self._on_queue_videos is not None:
+            self._on_queue_videos(existing, reason, parent_batch_id)
+
+    def _process_remaining(self) -> None:
+        paths = [e.video_path for e in self._summary.entries if e.needs_processing]
+        self._queue(paths, "Process Remaining", self._batch_id)
+
+    def _retry_failed_only(self) -> None:
+        paths = [e.video_path for e in self._summary.entries if e.status == TRK_FAILED]
+        self._queue(paths, "Retry Failed Only", self._batch_id)
+
+    def _resume_interrupted(self) -> None:
+        paths = [e.video_path for e in self._summary.entries if e.status == TRK_INTERRUPTED]
+        self._queue(paths, "Resume Interrupted", self._batch_id)
+
+    def shutdown(self) -> None:
+        self._thumb_loader.close()
+
+
 class VideoTrackerWindow(tk.Toplevel):
-    """Folder Status Dashboard + Searchable, Sortable, Filterable Video Processing Tracker."""
-
-    FILTER_OPTIONS = (
-        "All Videos",
-        "Remaining Only",
-        TRK_COMPLETED,
-        TRK_PROCESSING,
-        TRK_PENDING,
-        TRK_FAILED,
-        TRK_INTERRUPTED,
-        TRK_CANCELLED,
-        TRK_MISSING_SOURCE,
-        TRK_MISSING_EXPORTS,
-        TRK_PARTIAL_EXPORTS,
-    )
-
-    COLUMNS = (
-        ("filename", "Video Filename", 145),
-        ("source_folder", "Source Folder", 180),
-        ("duration", "Duration", 72),
-        ("size", "File Size", 75),
-        ("status", "Processing Status", 135),
-        ("mode", "Photography Mode Used", 150),
-        ("last_date", "Last Processing Date", 135),
-        ("proc_dur", "Proc. Duration", 85),
-        ("best_l", "Best L", 55),
-        ("best_p", "Best P", 55),
-        ("alt", "Alt", 48),
-        ("total_exp", "Total Exported", 85),
-        ("reason", "Failure Reason", 210),
-        ("output", "Output Location", 170),
-    )
+    """Backward-compatible Toplevel wrapper embedding VideoTrackerView."""
 
     def __init__(
         self,
@@ -207,393 +733,34 @@ class VideoTrackerWindow(tk.Toplevel):
         self.title("FramePick AI — Video Processing Tracker")
         p = get_theme_palette()
         self.configure(bg=p["bg_root"])
-        self.geometry("1180x720")
-        self.minsize(920, 560)
-        self.transient(master)
+        self.geometry("1280x760")
+        self.minsize(980, 600)
         enable_dark_titlebar(self, caption_hex=p["bg_header"])
-        self._kpi_tiles: list[tk.Frame] = []
-        self._header_divider: Optional[tk.Frame] = None
-
-        self._history = history_store
-        self._engine = VideoTrackerEngine(history_store)
-        self._selected_paths: Optional[list[Path]] = list(initial_paths) if initial_paths else None
-        self._batch_id: Optional[str] = batch_id
-        self._active_video_path: Optional[Path] = active_video_path
-        self._on_queue_videos = on_queue_videos
-
-        self._summary: FolderTrackerSummary = FolderTrackerSummary()
-        self._filtered_entries: list[VideoTrackerEntry] = []
-        self._sort_col: str = "filename"
-        self._sort_desc: bool = False
-
-        # Dashboard metric variables
-        self._m_total = tk.StringVar(value="0")
-        self._m_completed = tk.StringVar(value="0")
-        self._m_never = tk.StringVar(value="0")
-        self._m_failed = tk.StringVar(value="0")
-        self._m_interrupted = tk.StringVar(value="0")
-        self._m_cancelled = tk.StringVar(value="0")
-        self._m_missing_src = tk.StringVar(value="0")
-        self._m_missing_exp = tk.StringVar(value="0")
-        self._m_remaining = tk.StringVar(value="0")
-        self._m_est_dur = tk.StringVar(value="--:--:--")
-
-        self._search_var = tk.StringVar(value="")
-        self._filter_var = tk.StringVar(value="All Videos")
-        self._scope_var = tk.StringVar(value=self._scope_label())
-
-        self._build_ui()
-        self.refresh()
-
-    def apply_theme(self, palette: Optional[dict[str, str]] = None) -> None:
-        p = palette or get_theme_palette()
-        self.configure(bg=p["bg_root"])
-        enable_dark_titlebar(self, caption_hex=p["bg_header"])
-        if self._header_divider is not None:
-            self._header_divider.configure(bg=p["border"])
-        for tile in self._kpi_tiles:
-            try:
-                tile.configure(bg=p["bg_tile"], highlightbackground=p["border"])
-            except Exception:
-                pass
-
-    def _scope_label(self) -> str:
-        if self._batch_id:
-            return f"Scope: Batch {self._batch_id}"
-        if self._selected_paths:
-            return f"Scope: {len(self._selected_paths)} selected video(s)"
-        return "Scope: All SQLite History (unique videos)"
-
-    def _build_ui(self) -> None:
-        p = get_theme_palette()
-        # Studio Header Bar
-        hdr = ttk.Frame(self, style="Header.TFrame", padding=(16, 10, 16, 10))
-        hdr.pack(fill="x")
-        left_h = ttk.Frame(hdr, style="Header.TFrame")
-        left_h.pack(side="left")
-        ttk.Label(left_h, text="Video Processing Tracker", style="HeaderTitle.TLabel").pack(anchor="w")
-        ttk.Label(left_h, textvariable=self._scope_var, style="HeaderSubtitle.TLabel").pack(anchor="w", pady=(2, 0))
-        ttk.Button(hdr, text="Refresh", style="HeaderBtn.TButton", command=self.refresh).pack(side="right", padx=(6, 0))
-        ttk.Button(hdr, text="Show All History", style="HeaderBtn.TButton", command=self._show_all_history).pack(side="right", padx=(6, 0))
-        ttk.Button(hdr, text="Scan Folder...", style="Accent.TButton", command=self._scan_folder).pack(side="right")
-        self._header_divider = tk.Frame(self, bg=p["border"], height=1)
-        self._header_divider.pack(fill="x")
-
-        outer = ttk.Frame(self, padding=10)
-        outer.pack(fill="both", expand=True)
-        outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(1, weight=1)
-
-        # Folder Status Dashboard
-        dash = ttk.LabelFrame(outer, text=" Folder Status Dashboard (Unique Videos — Zero Double Counting) ", padding=8)
-        dash.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        for col in range(5):
-            dash.columnconfigure(col, weight=1, uniform="trk_dash")
-
-        metrics = [
-            (0, 0, "Total Unique Videos", self._m_total),
-            (0, 1, "Successfully Processed", self._m_completed),
-            (0, 2, "Never Processed", self._m_never),
-            (0, 3, "Previously Failed", self._m_failed),
-            (0, 4, "Interrupted", self._m_interrupted),
-            (1, 0, "Cancelled", self._m_cancelled),
-            (1, 1, "Missing Source Files", self._m_missing_src),
-            (1, 2, "Missing / Incomplete Exports", self._m_missing_exp),
-            (1, 3, "Remaining Videos", self._m_remaining),
-            (1, 4, "Est. Processing Duration", self._m_est_dur),
-        ]
-        for r, c, lbl, var in metrics:
-            tile = tk.Frame(
-                dash,
-                bg=p["bg_tile"],
-                highlightbackground=p["border"],
-                highlightthickness=1,
-                bd=0,
-            )
-            tile.grid(row=r, column=c, sticky="ew", padx=(0, 6), pady=(0, 5))
-            self._kpi_tiles.append(tile)
-            cell = ttk.Frame(tile, style="Kpi.TFrame", padding=(8, 4))
-            cell.pack(fill="both", expand=True)
-            ttk.Label(cell, text=lbl.upper(), style="KpiLabel.TLabel").pack(anchor="w")
-            ttk.Label(cell, textvariable=var, style="KpiVal.TLabel").pack(anchor="w", pady=(1, 0))
-
-        dbtn_row1 = ttk.Frame(dash, style="Panel.TFrame")
-        dbtn_row1.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(6, 2))
-        ttk.Button(dbtn_row1, text="Process Remaining Only (Recommended)", style="Accent.TButton", command=self._action_process_remaining).pack(side="left", padx=(0, 5))
-        ttk.Button(dbtn_row1, text="Retry Failed Only", command=self._action_retry_failed).pack(side="left", padx=(0, 5))
-        ttk.Button(dbtn_row1, text="Resume Interrupted Videos", command=self._action_resume_interrupted).pack(side="left", padx=(0, 5))
-        ttk.Button(dbtn_row1, text="Reprocess Selected Videos", command=self._action_reprocess_selected).pack(side="right")
-
-        dbtn_row2 = ttk.Frame(dash, style="Panel.TFrame")
-        dbtn_row2.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(2, 0))
-        ttk.Button(dbtn_row2, text="View Completed Videos", command=lambda: self._set_filter(TRK_COMPLETED)).pack(side="left", padx=(0, 5))
-        ttk.Button(dbtn_row2, text="View Remaining Videos", command=lambda: self._set_filter("Remaining Only")).pack(side="left", padx=(0, 5))
-        ttk.Button(dbtn_row2, text="Review Missing Exports", command=lambda: self._set_filter(TRK_MISSING_EXPORTS)).pack(side="left", padx=(0, 5))
-        ttk.Button(dbtn_row2, text="Export Status Report", command=self._export_csv).pack(side="right")
-
-        # Search + Filter + Table
-        tbl_box = ttk.Frame(outer, style="Panel.TFrame", padding=6)
-        tbl_box.grid(row=1, column=0, sticky="nsew")
-        tbl_box.columnconfigure(0, weight=1)
-        tbl_box.rowconfigure(1, weight=1)
-
-        fbar = ttk.Frame(tbl_box, style="Panel.TFrame")
-        fbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        ttk.Label(fbar, text="Search:", style="Panel.TLabel").pack(side="left", padx=(0, 4))
-        se = ttk.Entry(fbar, textvariable=self._search_var, width=28)
-        se.pack(side="left", padx=(0, 12))
-        self._search_var.trace_add("write", lambda *_: self._apply_filters())
-
-        ttk.Label(fbar, text="Status Filter:", style="Panel.TLabel").pack(side="left", padx=(0, 4))
-        fcb = ttk.Combobox(fbar, textvariable=self._filter_var, values=self.FILTER_OPTIONS, state="readonly", width=24)
-        fcb.pack(side="left")
-        fcb.bind("<<ComboboxSelected>>", lambda _e: self._apply_filters())
-
-        col_ids = [c[0] for c in self.COLUMNS]
-        self._tree = ttk.Treeview(tbl_box, columns=col_ids, show="headings", selectmode="extended")
-        for cid, label, width in self.COLUMNS:
-            self._tree.heading(cid, text=label, command=lambda k=cid: self._sort_by(k))
-            self._tree.column(cid, width=width, anchor="w")
-
-        # Color-coded status tags
-        self._tree.tag_configure(TRK_COMPLETED, foreground="#4ade80")       # Green
-        self._tree.tag_configure(TRK_PROCESSING, foreground="#60a5fa")      # Blue
-        self._tree.tag_configure(TRK_PENDING, foreground="#facc15")         # Yellow
-        self._tree.tag_configure(TRK_FAILED, foreground="#f87171")          # Red
-        self._tree.tag_configure(TRK_INTERRUPTED, foreground="#fb923c")     # Orange
-        self._tree.tag_configure(TRK_MISSING_EXPORTS, foreground="#fb923c") # Orange
-        self._tree.tag_configure(TRK_PARTIAL_EXPORTS, foreground="#fb923c") # Orange
-        self._tree.tag_configure(TRK_CANCELLED, foreground="#94a3b8")       # Grey
-        self._tree.tag_configure(TRK_MISSING_SOURCE, foreground="#94a3b8")  # Grey
-
-        self._tree.grid(row=1, column=0, sticky="nsew")
-        vsb = ttk.Scrollbar(tbl_box, orient="vertical", command=self._tree.yview)
-        vsb.grid(row=1, column=1, sticky="ns")
-        hsb = ttk.Scrollbar(tbl_box, orient="horizontal", command=self._tree.xview)
-        hsb.grid(row=2, column=0, sticky="ew")
-        self._tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-
-        # Row action bar
-        abar = ttk.Frame(outer, padding=(0, 6, 0, 0))
-        abar.grid(row=3, column=0, sticky="ew")
-        ttk.Button(abar, text="Open Source Location", command=self._open_selected_source).pack(side="left", padx=(0, 5))
-        ttk.Button(abar, text="Open Output Folder", command=self._open_selected_output).pack(side="left", padx=(0, 5))
-        ttk.Button(abar, text="View Exported Photos", command=self._view_exported_photos).pack(side="left", padx=(0, 5))
-        ttk.Button(abar, text="Retry Selected Videos", command=self._action_retry_selected).pack(side="left", padx=(0, 5))
-        ttk.Button(abar, text="Retry All Failed Videos", command=self._action_retry_failed).pack(side="left", padx=(0, 5))
-        ttk.Button(abar, text="Process All Remaining Videos", command=self._action_process_remaining).pack(side="left", padx=(0, 5))
-        ttk.Button(abar, text="Export CSV Report", command=self._export_csv).pack(side="right")
-
-    def refresh(self) -> None:
-        self._scope_var.set(self._scope_label())
-        if self._batch_id:
-            self._summary = self._engine.analyze_from_history(
-                batch_id=self._batch_id, active_video_path=self._active_video_path
-            )
-        elif self._selected_paths:
-            self._summary = self._engine.analyze_paths(
-                self._selected_paths, active_video_path=self._active_video_path
-            )
-        else:
-            self._summary = self._engine.analyze_from_history(active_video_path=self._active_video_path)
-
-        s = self._summary
-        self._m_total.set(f"{s.total_unique:,}")
-        self._m_completed.set(f"{s.completed:,}")
-        self._m_never.set(f"{s.never_processed:,}")
-        self._m_failed.set(f"{s.failed:,}")
-        self._m_interrupted.set(f"{s.interrupted:,}")
-        self._m_cancelled.set(f"{s.cancelled:,}")
-        self._m_missing_src.set(f"{s.missing_source:,}")
-        self._m_missing_exp.set(f"{s.missing_or_partial_exports:,}")
-        self._m_remaining.set(f"{s.remaining_unique:,}")
-        self._m_est_dur.set(_fmt_hms(s.estimated_remaining_sec))
-        self._apply_filters()
-
-    def _show_all_history(self) -> None:
-        self._batch_id = None
-        self._selected_paths = None
-        self.refresh()
-
-    def _scan_folder(self) -> None:
-        from framepick.pipeline import discover_videos
-
-        d = filedialog.askdirectory(title="Select Folder to Track (Recursive)", parent=self)
-        if not d:
-            return
-        found = discover_videos([d])
-        self._batch_id = None
-        self._selected_paths = found
-        self.refresh()
-
-    def _set_filter(self, filt: str) -> None:
-        self._filter_var.set(filt)
-        self._apply_filters()
-
-    def _sort_by(self, col: str) -> None:
-        if self._sort_col == col:
-            self._sort_desc = not self._sort_desc
-        else:
-            self._sort_col = col
-            self._sort_desc = False
-        self._apply_filters()
-
-    def _sort_key(self, e: VideoTrackerEntry):
-        k = self._sort_col
-        if k == "filename":
-            return e.filename.lower()
-        if k == "source_folder":
-            return e.source_folder.lower()
-        if k == "duration":
-            return e.duration_sec
-        if k == "size":
-            return e.file_size_bytes
-        if k == "status":
-            return e.status
-        if k == "mode":
-            return e.photography_mode.lower()
-        if k == "last_date":
-            return e.last_processed_at
-        if k == "proc_dur":
-            return e.processing_duration_sec
-        if k == "best_l":
-            return e.best_landscape
-        if k == "best_p":
-            return e.best_portrait
-        if k == "alt":
-            return e.alt_photos
-        if k == "total_exp":
-            return e.total_exported
-        if k == "reason":
-            return e.failure_reason.lower()
-        return e.output_location.lower()
-
-    def _apply_filters(self) -> None:
-        q = self._search_var.get().strip().lower()
-        flt = self._filter_var.get()
-        items: list[VideoTrackerEntry] = []
-        for e in self._summary.entries:
-            if flt == "Remaining Only" and not e.needs_processing:
-                continue
-            elif flt not in ("All Videos", "Remaining Only") and e.status != flt:
-                continue
-            if q:
-                blob = f"{e.filename} {e.source_folder} {e.status} {e.photography_mode} {e.failure_reason} {e.output_location}".lower()
-                if q not in blob:
-                    continue
-            items.append(e)
-
-        items.sort(key=self._sort_key, reverse=self._sort_desc)
-        self._filtered_entries = items
-
-        self._tree.delete(*self._tree.get_children())
-        for idx, e in enumerate(items):
-            dur_txt = f"{e.duration_sec:.1f}s" if e.duration_sec > 0 else "--"
-            sz_txt = f"{e.file_size_mb:.1f} MB" if e.file_size_bytes > 0 else "--"
-            pd_txt = _fmt_hms(e.processing_duration_sec) if e.processing_duration_sec > 0 else "--"
-            self._tree.insert(
-                "",
-                "end",
-                iid=str(idx),
-                tags=(e.status,),
-                values=(
-                    e.filename,
-                    e.source_folder,
-                    dur_txt,
-                    sz_txt,
-                    e.status,
-                    e.photography_mode or "--",
-                    e.last_processed_at or "--",
-                    pd_txt,
-                    e.best_landscape,
-                    e.best_portrait,
-                    e.alt_photos,
-                    e.total_exported,
-                    e.failure_reason,
-                    e.output_location,
-                ),
-            )
-
-    def _selected_entries(self) -> list[VideoTrackerEntry]:
-        return [self._filtered_entries[int(iid)] for iid in self._tree.selection() if int(iid) < len(self._filtered_entries)]
-
-    def _open_selected_source(self) -> None:
-        sel = self._selected_entries()
-        if not sel:
-            messagebox.showinfo("Select Video", "Select a row first.", parent=self)
-            return
-        _open_path(self, sel[0].video_path, select_file=True)
-
-    def _open_selected_output(self) -> None:
-        sel = self._selected_entries()
-        if not sel or not sel[0].output_location:
-            messagebox.showinfo("Output Folder", "No output location recorded for selected row.", parent=self)
-            return
-        _open_path(self, sel[0].output_location)
-
-    def _view_exported_photos(self) -> None:
-        sel = self._selected_entries()
-        if not sel:
-            return
-        entry = sel[0]
-        existing = [Path(fp) for fp in entry.exported_files if Path(fp).is_file()]
-        if existing:
-            _open_path(self, existing[0], select_file=True)
-        elif entry.output_location:
-            _open_path(self, entry.output_location)
-        else:
-            messagebox.showinfo("No Exports", f"No exported photographs found for {entry.filename}.", parent=self)
-
-    def _dispatch_paths(self, paths: list[Path], label: str) -> None:
-        available = [p for p in paths if p.is_file()]
-        if not available:
-            messagebox.showinfo(label, "No accessible video files match this action.", parent=self)
-            return
-        if self._on_queue_videos is not None:
-            self._on_queue_videos(available, label, self._batch_id)
-            self.lift()
-        else:
-            messagebox.showinfo(label, f"{len(available)} video(s) ready.", parent=self)
-
-    def _action_process_remaining(self) -> None:
-        paths = [e.video_path for e in self._summary.entries if e.needs_processing and e.source_exists]
-        self._dispatch_paths(paths, "Process Remaining Videos")
-
-    def _action_retry_failed(self) -> None:
-        paths = [e.video_path for e in self._summary.entries if e.status == TRK_FAILED and e.source_exists]
-        if not paths:
-            # Also check unresolved failed videos across SQLite history
-            unresolved = self._history.get_unresolved_failed_videos(batch_id=self._batch_id)
-            paths = [Path(r.source_path) for r in unresolved if Path(r.source_path).is_file()]
-        self._dispatch_paths(paths, "Retry Failed Videos")
-
-    def _action_resume_interrupted(self) -> None:
-        paths = [e.video_path for e in self._summary.entries if e.status == TRK_INTERRUPTED and e.source_exists]
-        self._dispatch_paths(paths, "Resume Interrupted Videos")
-
-    def _action_retry_selected(self) -> None:
-        sel = self._selected_entries()
-        paths = [e.video_path for e in sel if e.source_exists]
-        self._dispatch_paths(paths, "Retry Selected Videos")
-
-    def _action_reprocess_selected(self) -> None:
-        sel = self._selected_entries()
-        if not sel:
-            messagebox.showinfo("Reprocess Selected", "Select one or more videos in the table first.", parent=self)
-            return
-        paths = [e.video_path for e in sel if e.source_exists]
-        self._dispatch_paths(paths, "Reprocess Selected Videos")
-
-    def _export_csv(self) -> None:
-        dest = filedialog.asksaveasfilename(
-            title="Export Video Tracker Status CSV",
-            defaultextension=".csv",
-            initialfile="video_tracker_status.csv",
-            filetypes=[("CSV files", "*.csv")],
-            parent=self,
+        self._view = VideoTrackerView(
+            self,
+            history_store,
+            initial_paths=initial_paths,
+            batch_id=batch_id,
+            active_video_path=active_video_path,
+            on_queue_videos=on_queue_videos,
+            embedded=False,
         )
-        if not dest:
-            return
-        rows = self._filtered_entries if self._filtered_entries else self._summary.entries
-        export_status_csv(rows, dest)
-        messagebox.showinfo("Export Complete", f"Saved {len(rows)} row(s) to:\n{dest}", parent=self)
+        self._view.pack(fill="both", expand=True)
+
+    def __getattr__(self, name: str):
+        view = self.__dict__.get("_view")
+        if view is not None and hasattr(view, name):
+            return getattr(view, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def apply_theme(self, p: Optional[dict[str, str]] = None) -> None:
+        pal = p or get_theme_palette()
+        self.configure(bg=pal["bg_root"])
+        enable_dark_titlebar(self, caption_hex=pal["bg_header"])
+        self._view.apply_theme(pal)
+
+    def destroy(self) -> None:
+        view = self.__dict__.get("_view")
+        if view is not None:
+            view.shutdown()
+        super().destroy()

@@ -1,71 +1,94 @@
-"""Processing History & Batch History Dashboard window for FramePick AI.
+"""Obsidian Studio Processing History view & compatible Toplevel wrapper.
 
-Displays two tabs:
-  1. Video History — searchable, sortable individual video records with status filters,
-     optional Batch ID filter, and actions (Open Output Folder, Open Source Location,
-     Process Again, Export History to CSV).
-  2. Batch History — searchable, sortable batch processing session records with
-     Batch Details modal, View Individual Videos cross-link, Open Output Folder,
-     and Export Batch History to CSV.
+Matches reference 04-Processing-History.png: Video History | Batch History segmented tabs,
+searchable/filterable/sortable left list with thumbnails, and live inline right Details panel
+with 3-photo preview strip and SplitExportBar (Best photos blue vs Alternatives lavender).
+Preserves _BatchDetailsDialog and test-compatible attributes (_batch_tree, _displayed_batches,
+_displayed_records, _sort_batches_by, _notebook, _batch_tab, _view_batch_videos, _clear_batch_filter).
 """
 
 from __future__ import annotations
 
 import os
-import subprocess
 import tkinter as tk
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
 
-from framepick.gui.theme import BG_PANEL, BG_ROOT, WARNING, enable_dark_titlebar, get_theme_palette
+from PIL import ImageTk
+
+from framepick.gui.icons import get_icon
+from framepick.gui.theme import enable_dark_titlebar, get_theme_palette
+from framepick.gui.widgets import (
+    LazyThumbLoader,
+    ScrollableFrame,
+    SegmentedControl,
+    SplitExportBar,
+    StudioButton,
+    StudioCard,
+)
 from framepick.history import (
+    BATCH_STATUS_CANCELLED,
+    BATCH_STATUS_COMPLETED_ERRORS,
+    BATCH_STATUS_COMPLETED_OK,
+    BATCH_STATUS_INTERRUPTED,
     STATUS_CANCELLED,
     STATUS_COMPLETED,
     STATUS_FAILED,
     STATUS_INTERRUPTED,
-    STATUS_PENDING,
-    STATUS_PROCESSING,
     BatchRecord,
     HistoryRecord,
     ProcessingHistoryStore,
 )
 
-FILTER_OPTIONS = (
-    "All Videos",
-    STATUS_COMPLETED,
-    STATUS_PENDING,
-    STATUS_PROCESSING,
-    STATUS_FAILED,
-    STATUS_CANCELLED,
-    STATUS_INTERRUPTED,
-)
-
-BATCH_FILTER_OPTIONS = (
-    "All Batches",
-    STATUS_COMPLETED,
-    STATUS_PROCESSING,
-    STATUS_FAILED,
-    STATUS_CANCELLED,
-    STATUS_INTERRUPTED,
-)
-
 
 def _fmt_hms(sec: float) -> str:
-    """Format duration as HH:MM:SS (supports >24h without modulo wrap)."""
-    total = max(0, int(sec))
+    if sec < 0:
+        sec = 0.0
+    total = int(round(sec))
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def _fmt_time_short(ts: Optional[str]) -> str:
+def _fmt_time_12h(ts: Optional[str]) -> str:
     if not ts:
         return "--"
-    # "YYYY-MM-DD HH:MM:SS" -> "HH:MM:SS" if same date, keep full if needed
-    parts = ts.split(" ")
-    return parts[1] if len(parts) == 2 else ts
+    try:
+        dt = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S")
+        return dt.strftime("%I:%M %p")
+    except Exception:
+        parts = ts.split(" ")
+        return parts[1][:5] if len(parts) == 2 else ts
+
+
+def _fmt_date_short(date_str: str) -> str:
+    try:
+        dt = datetime.strptime(date_str[:10], "%Y-%m-%d")
+        return dt.strftime("%d %b %Y")
+    except Exception:
+        return date_str
+
+
+def _status_color(status: str, p: dict[str, str]) -> str:
+    s = (status or "").lower()
+    if "error" in s or "fail" in s:
+        return p["danger"]
+    if "interrupt" in s:
+        return p["warning"]
+    if "complete" in s:
+        return p["success"]
+    return p["fg_muted"]
+
+
+def _status_short(status: str) -> str:
+    if status == BATCH_STATUS_COMPLETED_ERRORS:
+        return "With errors"
+    if status == BATCH_STATUS_COMPLETED_OK:
+        return "Completed"
+    return status or "Unknown"
 
 
 class _BatchDetailsDialog(tk.Toplevel):
@@ -101,6 +124,7 @@ class _BatchDetailsDialog(tk.Toplevel):
             ("Total Wall-Clock Duration:", _fmt_hms(batch.wall_duration_sec)),
             ("Total Active Processing:", _fmt_hms(batch.active_duration_sec)),
             ("Total Paused Duration:", _fmt_hms(batch.paused_duration_sec)),
+            ("Sleep / Drive Wait:", f"{_fmt_hms(batch.sleep_duration_sec)} / {_fmt_hms(batch.drive_wait_duration_sec)}"),
             (
                 "Videos:",
                 f"Selected: {batch.total_videos_selected}  |  Completed: {batch.videos_completed}  |  "
@@ -132,35 +156,605 @@ class _BatchDetailsDialog(tk.Toplevel):
         self.grab_set()
 
 
+FILTER_OPTIONS = (
+    "All statuses",
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+    STATUS_INTERRUPTED,
+    STATUS_CANCELLED,
+)
+
+
+class HistoryView(tk.Frame):
+    """Embedded Obsidian Studio Processing History matching reference 04-Processing-History.png."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        history_store: ProcessingHistoryStore,
+        on_process_again: Callable[[Path], None],
+        initial_tab: str = "batches",
+        embedded: bool = True,
+        on_footer_update: Optional[Callable[[], None]] = None,
+    ) -> None:
+        p = get_theme_palette()
+        super().__init__(master, bg=p["bg_root"], bd=0, highlightthickness=0)
+        self._palette = p
+        self._history = history_store
+        self._on_process_again = on_process_again
+        self._embedded = embedded
+        self._on_footer_update = on_footer_update
+        self._thumb_loader = LazyThumbLoader(self, max_entries=96)
+
+        self._tab_var = tk.StringVar(value="batches" if initial_tab == "batches" else "videos")
+        self._search_var = tk.StringVar(value="")
+        self._status_var = tk.StringVar(value="All statuses")
+        self._sort_var = tk.StringVar(value="Newest first")
+        self._batch_filter_id: Optional[str] = None
+        self._batch_sort_col = "date"
+        self._batch_sort_desc = True
+
+        self._displayed_batches: list[BatchRecord] = []
+        self._displayed_records: list[HistoryRecord] = []
+        self._batches_by_id: dict[str, BatchRecord] = {}
+        self._records_by_id: dict[int, HistoryRecord] = {}
+        self._selected_batch_id: Optional[str] = None
+        self._selected_record_id: Optional[int] = None
+        self._count_lbl_var = tk.StringVar(value="0 batches")
+        self._detail_thumbs: list[ImageTk.PhotoImage] = []
+
+        self._build_ui()
+
+        # Hidden compatibility widgets for existing tests referencing _notebook / _batch_tab / _batch_tree
+        self._notebook = ttk.Notebook(self)
+        self._video_tab = ttk.Frame(self._notebook)
+        self._batch_tab = ttk.Frame(self._notebook)
+        self._notebook.add(self._video_tab, text="Videos")
+        self._notebook.add(self._batch_tab, text="Batches")
+        self._batch_tree = ttk.Treeview(self._batch_tab, columns=("batch_id",), show="headings")
+        self._notebook.select(self._batch_tab if self._tab_var.get() == "batches" else self._video_tab)
+        self._notebook.bind("<<NotebookTabChanged>>", self._on_compat_nb_change)
+
+        self._search_var.trace_add("write", lambda *_: self.refresh_all())
+        self.refresh_all()
+
+    def _on_compat_nb_change(self, _e=None) -> None:
+        try:
+            sel = self._notebook.select()
+            if sel == str(self._batch_tab):
+                self._tab_var.set("batches")
+            elif sel == str(self._video_tab):
+                self._tab_var.set("videos")
+            self.refresh_all()
+        except Exception:
+            pass
+
+    def _build_ui(self) -> None:
+        p = self._palette
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        # ---- Top header row ----
+        top = tk.Frame(self, bg=p["bg_root"])
+        top.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 10))
+        top.columnconfigure(2, weight=1)
+        self._top = top
+
+        self._title_lbl = tk.Label(top, text="Processing History", bg=p["bg_root"], fg=p["fg_text"], font=("Segoe UI", 15, "bold"))
+        self._title_lbl.grid(row=0, column=0, sticky="w", padx=(0, 16))
+
+        self._tab_seg = SegmentedControl(
+            top,
+            [("Video History", "videos"), ("Batch History", "batches")],
+            self._tab_var,
+            command=lambda _v: self._on_tab_change(),
+            padx=16,
+            pady=6,
+        )
+        self._tab_seg.grid(row=0, column=1, sticky="w")
+
+        self._refresh_btn = StudioButton(top, text="Refresh", variant="ghost", icon="refresh", icon_size=14, command=self.refresh_all)
+        self._refresh_btn.grid(row=0, column=3, sticky="e", padx=(0, 8))
+        self._export_btn = StudioButton(top, text="Export CSV", icon="download", icon_size=14, pady=6, padx=12, command=self._export_csv)
+        self._export_btn.grid(row=0, column=4, sticky="e")
+
+        # ---- Main 2-column split ----
+        body = tk.Frame(self, bg=p["bg_root"])
+        body.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 8))
+        body.columnconfigure(0, weight=18, minsize=560)
+        body.columnconfigure(1, weight=10, minsize=340)
+        body.rowconfigure(0, weight=1)
+        self._body = body
+
+        # Left list card
+        left = StudioCard(body)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(2, weight=1)
+        self._left_card = left
+
+        lbar = tk.Frame(left, bg=p["bg_panel"])
+        lbar.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
+        lbar.columnconfigure(2, weight=1)
+        self._lbar = lbar
+
+        srch_wrap = tk.Frame(lbar, bg=p["bg_input"], highlightbackground=p["border"], highlightthickness=1)
+        srch_wrap.grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self._srch_wrap = srch_wrap
+        self._srch_icon = tk.Label(srch_wrap, bg=p["bg_input"], image=get_icon("search", 14, p["fg_muted"], master=self))
+        self._srch_icon.pack(side="left", padx=(8, 4))
+        self._search_entry = tk.Entry(srch_wrap, textvariable=self._search_var, bg=p["bg_input"], fg=p["fg_text"], insertbackground=p["fg_text"], relief="flat", width=26, font=("Segoe UI", 9))
+        self._search_entry.pack(side="left", padx=(0, 8), pady=5)
+
+        self._status_cb = ttk.Combobox(lbar, textvariable=self._status_var, values=list(FILTER_OPTIONS), state="readonly", width=18)
+        self._status_cb.grid(row=0, column=1, sticky="w")
+        self._status_cb.bind("<<ComboboxSelected>>", lambda _e: self.refresh_all())
+
+        # Optional batch drill-down chip
+        self._filter_chip = tk.Frame(lbar, bg=p["accent_soft"], highlightbackground=p["accent"], highlightthickness=1)
+        self._filter_chip_lbl = tk.Label(self._filter_chip, text="", bg=p["accent_soft"], fg=p["accent_fg"], font=("Segoe UI", 8, "bold"), padx=6, pady=2)
+        self._filter_chip_lbl.pack(side="left")
+        clr_chip = tk.Label(self._filter_chip, text="✕", bg=p["accent_soft"], fg=p["accent_fg"], font=("Segoe UI", 8, "bold"), cursor="hand2", padx=4)
+        clr_chip.pack(side="left")
+        clr_chip.bind("<ButtonRelease-1>", lambda _e: self._clear_batch_filter())
+
+        hdr = tk.Frame(left, bg=p["bg_tile"], highlightbackground=p["border"], highlightthickness=1)
+        hdr.grid(row=1, column=0, sticky="ew", padx=1)
+        self._hdr = hdr
+        self._hdr_widgets: list[tk.Label] = []
+
+        self._rows_scroll = ScrollableFrame(left, bg_key="bg_panel")
+        self._rows_scroll.grid(row=2, column=0, sticky="nsew")
+
+        lfoot = tk.Frame(left, bg=p["bg_panel"])
+        lfoot.grid(row=3, column=0, sticky="ew", padx=14, pady=8)
+        self._lfoot = lfoot
+        self._count_lbl = tk.Label(lfoot, textvariable=self._count_lbl_var, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9))
+        self._count_lbl.pack(side="left")
+        self._sort_cb = ttk.Combobox(lfoot, textvariable=self._sort_var, values=["Newest first", "Oldest first", "Most photos"], state="readonly", width=15)
+        self._sort_cb.pack(side="right")
+        self._sort_cb.bind("<<ComboboxSelected>>", lambda _e: self.refresh_all())
+
+        # Right inline Details card
+        right = StudioCard(body)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(0, weight=1)
+        self._right_card = right
+        self._detail_scroll = ScrollableFrame(right, bg_key="bg_panel")
+        self._detail_scroll.grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
+
+        if not self._embedded:
+            ft = tk.Frame(self, bg=p["bg_header"], highlightbackground=p["border"], highlightthickness=1)
+            ft.grid(row=2, column=0, sticky="ew")
+            self._local_ft = ft
+            self.build_footer_buttons(ft)
+
+    def build_footer_buttons(self, container: tk.Frame) -> None:
+        btn_out = StudioButton(container, text="Open output folder", icon="folder", pady=7, padx=14, command=self._open_selected_output)
+        btn_out.pack(side="left", padx=(0, 8))
+        if self._tab_var.get() == "batches":
+            btn_act = StudioButton(container, text="View individual videos", variant="primary", icon="play", icon_size=13, pady=7, padx=16, command=self._view_batch_videos)
+            btn_act.pack(side="left")
+        else:
+            btn_act = StudioButton(container, text="Reprocess video", variant="primary", icon="refresh", icon_size=13, pady=7, padx=16, command=self._reprocess_selected_video)
+            btn_act.pack(side="left")
+
+    def apply_theme(self, p: Optional[dict[str, str]] = None) -> None:
+        pal = p or get_theme_palette()
+        self._palette = pal
+        self.configure(bg=pal["bg_root"])
+        for frm in (self._top, self._body):
+            frm.configure(bg=pal["bg_root"])
+        self._title_lbl.configure(bg=pal["bg_root"], fg=pal["fg_text"])
+        self._tab_seg.apply_theme(pal)
+        self._refresh_btn.apply_theme(pal)
+        self._export_btn.apply_theme(pal)
+        for card in (self._left_card, self._right_card):
+            card.apply_theme(pal)
+        for frm in (self._lbar, self._lfoot):
+            frm.configure(bg=pal["bg_panel"])
+        self._srch_wrap.configure(bg=pal["bg_input"], highlightbackground=pal["border"])
+        self._srch_icon.configure(bg=pal["bg_input"], image=get_icon("search", 14, pal["fg_muted"], master=self))
+        self._search_entry.configure(bg=pal["bg_input"], fg=pal["fg_text"], insertbackground=pal["fg_text"])
+        self._hdr.configure(bg=pal["bg_tile"], highlightbackground=pal["border"])
+        self._count_lbl.configure(bg=pal["bg_panel"], fg=pal["fg_muted"])
+        self._rows_scroll.apply_theme(pal)
+        self._detail_scroll.apply_theme(pal)
+        self.refresh_all()
+
+    def _on_tab_change(self) -> None:
+        self.refresh_all()
+        if self._on_footer_update is not None:
+            self._on_footer_update()
+
+    def _sort_batches_by(self, col: str) -> None:
+        if self._batch_sort_col == col:
+            self._batch_sort_desc = not self._batch_sort_desc
+        else:
+            self._batch_sort_col = col
+            self._batch_sort_desc = True
+        self.refresh_all()
+
+    def refresh_all(self) -> None:
+        tab = self._tab_var.get()
+        if tab == "batches":
+            self._refresh_batches()
+        else:
+            self._refresh_videos()
+
+    def _refresh_batches(self) -> None:
+        p = self._palette
+        self._filter_chip.grid_forget()
+        all_b = self._history.list_batch_records(
+            status_filter=self._status_var.get() if self._status_var.get() != "All statuses" else "",
+            search_query=self._search_var.get().strip(),
+        )
+        sort_choice = self._sort_var.get()
+        if sort_choice == "Oldest first":
+            all_b.sort(key=lambda b: b.started_at or "", reverse=False)
+        elif sort_choice == "Most photos":
+            all_b.sort(key=lambda b: b.total_photos_exported, reverse=True)
+        elif self._batch_sort_col == "modes":
+            all_b.sort(key=lambda b: b.display_modes.lower(), reverse=self._batch_sort_desc)
+        elif self._batch_sort_col == "best_tot":
+            all_b.sort(key=lambda b: b.total_best_photos, reverse=self._batch_sort_desc)
+        else:
+            all_b.sort(key=lambda b: b.started_at or "", reverse=True)
+
+        self._displayed_batches = all_b
+        self._batches_by_id = {b.batch_id: b for b in all_b}
+        self._count_lbl_var.set(f"{len(all_b)} batch{'es' if len(all_b) != 1 else ''}")
+
+        # Keep hidden compat _batch_tree synced
+        self._batch_tree.delete(*self._batch_tree.get_children())
+        for b in all_b:
+            self._batch_tree.insert("", "end", iid=b.batch_id, values=(b.batch_id,))
+
+        if self._selected_batch_id not in self._batches_by_id:
+            self._selected_batch_id = all_b[0].batch_id if all_b else None
+
+        # Header
+        for c in self._hdr.winfo_children():
+            c.destroy()
+        for ci, (txt, minw, cw, anc) in enumerate((("Batch / Date", 250, 0, "w"), ("Status", 118, 12, "w"), ("Videos", 70, 7, "center"), ("Photos", 68, 6, "center"), ("Elapsed", 82, 8, "center"))):
+            self._hdr.columnconfigure(ci, weight=1 if ci == 0 else 0, minsize=minw)
+            tk.Label(self._hdr, text=txt, bg=p["bg_tile"], fg=p["fg_muted"], font=("Segoe UI", 9, "bold"), anchor=anc, width=cw if cw else 0).grid(row=0, column=ci, sticky="ew", padx=5, pady=8)
+
+        inner = self._rows_scroll.inner
+        for c in inner.winfo_children():
+            c.destroy()
+        self._thumb_loader.cancel_pending()
+
+        if not all_b:
+            tk.Label(inner, text="No processing batches found.", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 10), pady=40).pack()
+            self._render_batch_details(None)
+            return
+
+        for b in all_b:
+            is_sel = b.batch_id == self._selected_batch_id
+            bg = p["bg_selected"] if is_sel else p["bg_panel"]
+            rf = tk.Frame(inner, bg=bg, cursor="hand2")
+            rf.pack(fill="x")
+            for ci, minw in ((0, 250), (1, 118), (2, 70), (3, 68), (4, 82)):
+                rf.columnconfigure(ci, weight=1 if ci == 0 else 0, minsize=minw)
+
+            c0 = tk.Frame(rf, bg=bg)
+            c0.grid(row=0, column=0, sticky="w", padx=8, pady=8)
+            tl = tk.Label(c0, bg=bg, bd=0)
+            tl.pack(side="left", padx=(0, 8))
+            self._load_batch_thumb_into(b.batch_id, tl, 64, 38)
+            meta = tk.Frame(c0, bg=bg)
+            meta.pack(side="left")
+            tk.Label(meta, text=_fmt_time_12h(b.started_at), bg=bg, fg=p["fg_text"], font=("Segoe UI", 9, "bold"), anchor="w").pack(anchor="w")
+            tk.Label(meta, text=_fmt_date_short(b.batch_date), bg=bg, fg=p["fg_muted"], font=("Segoe UI", 8), anchor="w").pack(anchor="w")
+
+            scol = _status_color(b.status, p)
+            tk.Label(rf, text=f"●  {_status_short(b.status)}", bg=bg, fg=scol, font=("Segoe UI", 9, "bold"), anchor="w", width=12).grid(row=0, column=1, sticky="w", padx=5)
+            tk.Label(rf, text=f"{b.videos_completed} / {b.total_videos_selected}", bg=bg, fg=p["fg_text"], font=("Segoe UI", 9), width=7).grid(row=0, column=2, padx=5)
+            tk.Label(rf, text=f"{b.total_photos_exported:,}", bg=bg, fg=p["fg_text"], font=("Segoe UI", 9), width=6).grid(row=0, column=3, padx=5)
+            tk.Label(rf, text=_fmt_hms(b.active_duration_sec), bg=bg, fg=p["fg_muted"], font=("Segoe UI", 9), width=8).grid(row=0, column=4, padx=5)
+
+            def _bind_sel(w: tk.Widget, bid=b.batch_id) -> None:
+                w.bind("<ButtonRelease-1>", lambda _e: self._select_batch(bid))
+
+            for w in (rf, c0, meta):
+                _bind_sel(w)
+            for child in rf.winfo_children():
+                _bind_sel(child)
+            tk.Frame(inner, height=1, bg=p["border"]).pack(fill="x", padx=10)
+
+        self._render_batch_details(self._batches_by_id.get(self._selected_batch_id or ""))
+
+    def _load_batch_thumb_into(self, batch_id: str, lbl: tk.Label, w: int, h: int) -> None:
+        recs = self._history.list_records(batch_id=batch_id)
+        img_path: Optional[Path] = None
+        for r in recs:
+            for fp in r.exported_files:
+                pp = Path(fp)
+                if pp.is_file():
+                    img_path = pp
+                    break
+            if img_path:
+                break
+
+        def _apply(ph: ImageTk.PhotoImage, target=lbl) -> None:
+            try:
+                if target.winfo_exists():
+                    target.configure(image=ph)
+                    target._img_ref = ph  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+        if img_path is not None:
+            ph = self._thumb_loader.request(img_path, w, h, _apply, is_video=False, radius=5)
+            lbl.configure(image=ph)
+        else:
+            lbl.configure(image=self._thumb_loader.placeholder(w, h))
+
+    def _select_batch(self, batch_id: str) -> None:
+        self._selected_batch_id = batch_id
+        self._batch_tree.selection_set(batch_id)
+        self._refresh_batches()
+
+    def _render_batch_details(self, batch: Optional[BatchRecord]) -> None:
+        p = self._palette
+        inner = self._detail_scroll.inner
+        for c in inner.winfo_children():
+            c.destroy()
+        self._detail_thumbs.clear()
+        wrap = tk.Frame(inner, bg=p["bg_panel"])
+        wrap.pack(fill="both", expand=True, padx=16, pady=14)
+        if batch is None:
+            tk.Label(wrap, text="Select a batch to view details.", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 10)).pack(pady=30)
+            return
+
+        hdr = tk.Frame(wrap, bg=p["bg_panel"])
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Batch details", bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 12, "bold")).pack(side="left")
+        scol = _status_color(batch.status, p)
+        tk.Label(hdr, text=f"✓  {batch.status}" if "complete" in batch.status.lower() and "error" not in batch.status.lower() else f"●  {batch.status}", bg=p["bg_panel"], fg=scol, font=("Segoe UI", 9, "bold")).pack(side="right")
+        tk.Label(wrap, text=batch.batch_id, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 10))
+
+        # 3-photo preview strip
+        strip = tk.Frame(wrap, bg=p["bg_panel"])
+        strip.pack(fill="x", pady=(0, 12))
+        recs = self._history.list_records(batch_id=batch.batch_id)
+        previews: list[Path] = []
+        for r in recs:
+            for fp in r.exported_files:
+                pp = Path(fp)
+                if pp.is_file():
+                    previews.append(pp)
+                    if len(previews) >= 3:
+                        break
+            if len(previews) >= 3:
+                break
+        for i in range(3):
+            tl = tk.Label(strip, bg=p["bg_tile"], bd=0)
+            tl.pack(side="left", padx=(0, 6 if i < 2 else 0))
+            if i < len(previews):
+                def _apply(ph: ImageTk.PhotoImage, target=tl) -> None:
+                    try:
+                        if target.winfo_exists():
+                            target.configure(image=ph)
+                            target._img_ref = ph  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                ph = self._thumb_loader.request(previews[i], 106, 62, _apply, is_video=False, radius=5)
+                tl.configure(image=ph)
+                self._detail_thumbs.append(ph)
+            else:
+                ph = self._thumb_loader.placeholder(106, 62)
+                tl.configure(image=ph)
+                self._detail_thumbs.append(ph)
+
+        kv = tk.Frame(wrap, bg=p["bg_panel"])
+        kv.pack(fill="x", pady=(0, 10))
+        kv.columnconfigure(1, weight=1)
+        stats = [
+            ("Mode", batch.display_modes),
+            ("Videos completed", f"{batch.videos_completed} of {batch.total_videos_selected}"),
+            ("Frames analyzed", f"{batch.total_frames_analyzed:,}"),
+            ("Active time", _fmt_hms(batch.active_duration_sec)),
+        ]
+        if batch.paused_duration_sec > 0 or batch.sleep_duration_sec > 0 or batch.drive_wait_duration_sec > 0:
+            stats.append(("Paused / Sleep / Drive", f"{_fmt_hms(batch.paused_duration_sec)} / {_fmt_hms(batch.sleep_duration_sec)} / {_fmt_hms(batch.drive_wait_duration_sec)}"))
+        for idx, (k, v) in enumerate(stats):
+            tk.Label(kv, text=k, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 9), anchor="w").grid(row=idx, column=0, sticky="w", pady=3, padx=(0, 8))
+            tk.Label(kv, text=v, bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 9), anchor="e", wraplength=240, justify="right").grid(row=idx, column=1, sticky="e", pady=3)
+
+        tk.Frame(wrap, height=1, bg=p["border"]).pack(fill="x", pady=10)
+
+        ex_hdr = tk.Frame(wrap, bg=p["bg_panel"])
+        ex_hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(ex_hdr, text="Photo exports", bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 11, "bold")).pack(side="left")
+        tk.Label(ex_hdr, text=f"{batch.total_photos_exported:,} total", bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 10, "bold")).pack(side="right")
+
+        bar = SplitExportBar(wrap, height=12)
+        bar.pack(fill="x", pady=(0, 10))
+        bar.set_counts(batch.total_best_photos, batch.total_alt_photos)
+
+        br = tk.Frame(wrap, bg=p["bg_panel"])
+        br.pack(fill="x", pady=2)
+        tk.Label(br, text="●  Best photos", bg=p["bg_panel"], fg=p["accent_bright"], font=("Segoe UI", 9, "bold")).pack(side="left")
+        tk.Label(br, text=str(batch.total_best_photos), bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 10, "bold")).pack(side="right")
+        tk.Label(wrap, text=f"{batch.best_landscape_count} landscape · {batch.best_portrait_count} portrait", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 8)).pack(anchor="w", padx=(16, 0), pady=(0, 6))
+
+        ar = tk.Frame(wrap, bg=p["bg_panel"])
+        ar.pack(fill="x", pady=2)
+        tk.Label(ar, text="●  Alternatives", bg=p["bg_panel"], fg=p["lavender"], font=("Segoe UI", 9, "bold")).pack(side="left")
+        tk.Label(ar, text=str(batch.total_alt_photos), bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 10, "bold")).pack(side="right")
+
+    def _refresh_videos(self) -> None:
+        p = self._palette
+        if self._batch_filter_id:
+            self._filter_chip_lbl.configure(text=f"Batch: {self._batch_filter_id}")
+            self._filter_chip.grid(row=0, column=3, sticky="e")
+        else:
+            self._filter_chip.grid_forget()
+
+        recs = self._history.list_records(
+            status_filter=self._status_var.get() if self._status_var.get() != "All statuses" else "",
+            search_query=self._search_var.get().strip(),
+            batch_id=self._batch_filter_id or "",
+        )
+        sort_choice = self._sort_var.get()
+        if sort_choice == "Oldest first":
+            recs.sort(key=lambda r: r.display_date, reverse=False)
+        elif sort_choice == "Most photos":
+            recs.sort(key=lambda r: r.total_photos, reverse=True)
+        else:
+            recs.sort(key=lambda r: r.display_date, reverse=True)
+
+        self._displayed_records = recs
+        self._records_by_id = {r.id: r for r in recs}
+        self._count_lbl_var.set(f"{len(recs)} video record{'s' if len(recs) != 1 else ''}")
+
+        if self._selected_record_id not in self._records_by_id:
+            self._selected_record_id = recs[0].id if recs else None
+
+        for c in self._hdr.winfo_children():
+            c.destroy()
+        for ci, (txt, minw, cw, anc) in enumerate((("Video / Date", 200, 0, "w"), ("Status", 125, 13, "w"), ("Mode", 110, 12, "w"), ("Best", 56, 5, "center"), ("Alt", 50, 4, "center"))):
+            self._hdr.columnconfigure(ci, weight=1 if ci == 0 else 0, minsize=minw)
+            tk.Label(self._hdr, text=txt, bg=p["bg_tile"], fg=p["fg_muted"], font=("Segoe UI", 9, "bold"), anchor=anc, width=cw if cw else 0).grid(row=0, column=ci, sticky="ew", padx=6, pady=8)
+
+        inner = self._rows_scroll.inner
+        for c in inner.winfo_children():
+            c.destroy()
+
+        if not recs:
+            tk.Label(inner, text="No video records found.", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 10), pady=40).pack()
+            self._render_video_details(None)
+            return
+
+        for r in recs[:150]:
+            is_sel = r.id == self._selected_record_id
+            bg = p["bg_selected"] if is_sel else p["bg_panel"]
+            rf = tk.Frame(inner, bg=bg, cursor="hand2")
+            rf.pack(fill="x")
+            for ci, minw in ((0, 200), (1, 125), (2, 110), (3, 56), (4, 50)):
+                rf.columnconfigure(ci, weight=1 if ci == 0 else 0, minsize=minw)
+
+            c0 = tk.Frame(rf, bg=bg)
+            c0.grid(row=0, column=0, sticky="w", padx=10, pady=8)
+            tk.Label(c0, text=r.filename, bg=bg, fg=p["fg_text"], font=("Segoe UI", 9, "bold"), anchor="w").pack(anchor="w")
+            tk.Label(c0, text=r.display_date[:19], bg=bg, fg=p["fg_muted"], font=("Segoe UI", 8), anchor="w").pack(anchor="w")
+            m_txt = r.display_modes or "—"
+            if m_txt.startswith("Auto Detect"):
+                m_txt = "Auto Detect"
+            tk.Label(rf, text=f"●  {r.status}", bg=bg, fg=_status_color(r.status, p), font=("Segoe UI", 9, "bold"), anchor="w", width=13).grid(row=0, column=1, sticky="w", padx=6)
+            tk.Label(rf, text=m_txt, bg=bg, fg=p["fg_muted"], font=("Segoe UI", 8), anchor="w", width=12).grid(row=0, column=2, sticky="w", padx=6)
+            tk.Label(rf, text=str(r.total_best_photos), bg=bg, fg=p["fg_text"], font=("Segoe UI", 9), width=5).grid(row=0, column=3, padx=6)
+            tk.Label(rf, text=str(r.total_alt_photos), bg=bg, fg=p["fg_muted"], font=("Segoe UI", 9), width=4).grid(row=0, column=4, padx=6)
+
+            for w in (rf, c0):
+                w.bind("<ButtonRelease-1>", lambda _e, rid=r.id: self._select_video(rid))
+            for child in rf.winfo_children():
+                child.bind("<ButtonRelease-1>", lambda _e, rid=r.id: self._select_video(rid))
+            tk.Frame(inner, height=1, bg=p["border"]).pack(fill="x", padx=10)
+
+        self._render_video_details(self._records_by_id.get(self._selected_record_id or -1))
+
+    def _select_video(self, rec_id: int) -> None:
+        self._selected_record_id = rec_id
+        self._refresh_videos()
+
+    def _render_video_details(self, rec: Optional[HistoryRecord]) -> None:
+        p = self._palette
+        inner = self._detail_scroll.inner
+        for c in inner.winfo_children():
+            c.destroy()
+        wrap = tk.Frame(inner, bg=p["bg_panel"])
+        wrap.pack(fill="both", expand=True, padx=16, pady=14)
+        if rec is None:
+            tk.Label(wrap, text="Select a video record to view details.", bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 10)).pack(pady=30)
+            return
+
+        tk.Label(wrap, text="Video details", bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        tk.Label(wrap, text=rec.filename, bg=p["bg_panel"], fg=p["accent_fg"], font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(2, 10))
+        rows = [
+            ("Status", rec.status),
+            ("Mode", rec.display_modes),
+            ("Batch ID", rec.display_batch_id),
+            ("Date", rec.display_date),
+            ("Processing time", _fmt_hms(rec.processing_duration_sec)),
+            ("Best L / P", f"{rec.effective_best_counts[0]} / {rec.effective_best_counts[1]}"),
+            ("Alt L / P", f"{rec.effective_alt_counts[0]} / {rec.effective_alt_counts[1]}"),
+            ("Source path", rec.source_path),
+            ("Output folder", rec.output_folder or "—"),
+        ]
+        if rec.error_message:
+            rows.append(("Error", rec.error_message))
+        for k, v in rows:
+            tk.Label(wrap, text=k, bg=p["bg_panel"], fg=p["fg_muted"], font=("Segoe UI", 8)).pack(anchor="w", pady=(4, 0))
+            tk.Label(wrap, text=v, bg=p["bg_panel"], fg=p["fg_text"], font=("Segoe UI", 9), wraplength=340, justify="left").pack(anchor="w")
+
+        StudioButton(wrap, text="Open source folder", icon="folder", icon_size=13, pady=5, command=lambda: self._open_dir(Path(rec.source_path).parent)).pack(anchor="w", pady=(12, 0))
+
+    def _view_batch_videos(self) -> None:
+        sel = self._batch_tree.selection()
+        bid = sel[0] if sel else self._selected_batch_id
+        if not bid:
+            return
+        self._batch_filter_id = bid
+        self._tab_var.set("videos")
+        self._notebook.select(self._video_tab)
+        self.refresh_all()
+        if self._on_footer_update is not None:
+            self._on_footer_update()
+
+    def _clear_batch_filter(self) -> None:
+        self._batch_filter_id = None
+        self.refresh_all()
+
+    def _open_selected_output(self) -> None:
+        out_str = ""
+        if self._tab_var.get() == "batches" and self._selected_batch_id in self._batches_by_id:
+            out_str = self._batches_by_id[self._selected_batch_id].output_folder
+        elif self._selected_record_id in self._records_by_id:
+            out_str = self._records_by_id[self._selected_record_id].output_folder
+        if out_str:
+            self._open_dir(Path(out_str))
+
+    def _open_dir(self, path: Path) -> None:
+        if not path.exists():
+            messagebox.showwarning("Missing Folder", f"Folder does not exist:\n{path}", parent=self.winfo_toplevel())
+            return
+        try:
+            os.startfile(str(path))
+        except Exception:
+            webbrowser.open(path.as_uri())
+
+    def _reprocess_selected_video(self) -> None:
+        rec = self._records_by_id.get(self._selected_record_id or -1)
+        if rec is None:
+            return
+        p = Path(rec.source_path)
+        if not p.is_file():
+            messagebox.showwarning("Source Missing", f"Source video not found:\n{p}", parent=self.winfo_toplevel())
+            return
+        self._on_process_again(p)
+
+    def _export_csv(self) -> None:
+        if self._tab_var.get() == "batches":
+            dest = filedialog.asksaveasfilename(parent=self.winfo_toplevel(), defaultextension=".csv", initialfile="batch_history.csv", filetypes=[("CSV files", "*.csv")])
+            if dest:
+                self._history.export_batch_history_csv(Path(dest))
+                messagebox.showinfo("Exported", f"Saved to {dest}", parent=self.winfo_toplevel())
+        else:
+            dest = filedialog.asksaveasfilename(parent=self.winfo_toplevel(), defaultextension=".csv", initialfile="processing_history.csv", filetypes=[("CSV files", "*.csv")])
+            if dest:
+                self._history.export_csv(Path(dest))
+                messagebox.showinfo("Exported", f"Saved to {dest}", parent=self.winfo_toplevel())
+
+    def shutdown(self) -> None:
+        self._thumb_loader.close()
+
+
 class ProcessingHistoryWindow(tk.Toplevel):
-    """Searchable and sortable Processing History & Batch History Dashboard."""
-
-    COLUMNS = (
-        ("filename", "Filename", 175, "w"),
-        ("date", "Date", 130, "w"),
-        ("mode", "Photography Mode", 145, "w"),
-        ("status", "Status", 90, "center"),
-        ("landscape", "Best L", 60, "e"),
-        ("portrait", "Best P", 60, "e"),
-        ("total", "Total Photos", 85, "e"),
-        ("duration", "Processing Time", 95, "center"),
-        ("output", "Output Location", 220, "w"),
-    )
-
-    BATCH_COLUMNS = (
-        ("batch_id", "Batch ID", 180, "w"),
-        ("date", "Date", 88, "center"),
-        ("start_time", "Start Time", 82, "center"),
-        ("end_time", "End Time", 82, "center"),
-        ("active_dur", "Active Duration", 98, "center"),
-        ("paused_dur", "Paused Duration", 98, "center"),
-        ("videos", "Videos Processed", 105, "center"),
-        ("modes", "Modes Used", 150, "w"),
-        ("best_l", "Landscape Photos", 100, "e"),
-        ("best_p", "Portrait Photos", 95, "e"),
-        ("best_tot", "Total Best Photos", 105, "e"),
-        ("status", "Final Status", 90, "center"),
-    )
+    """Backward-compatible Toplevel wrapper embedding HistoryView."""
 
     def __init__(
         self,
@@ -173,576 +767,26 @@ class ProcessingHistoryWindow(tk.Toplevel):
         self.title("FramePick AI — Processing & Batch History")
         p = get_theme_palette()
         self.configure(bg=p["bg_root"])
-        self.geometry("1240x700")
-        self.minsize(980, 540)
+        self.geometry("1260x720")
+        self.minsize(980, 560)
         enable_dark_titlebar(self, caption_hex=p["bg_header"])
-        self._header_divider: Optional[tk.Frame] = None
+        self._view = HistoryView(self, history_store, on_process_again, initial_tab=initial_tab, embedded=False)
+        self._view.pack(fill="both", expand=True)
 
-        self._history = history_store
-        self._on_process_again = on_process_again
+    def __getattr__(self, name: str):
+        view = self.__dict__.get("_view")
+        if view is not None and hasattr(view, name):
+            return getattr(view, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
-        # Video History state
-        self._search_var = tk.StringVar(value="")
-        self._filter_var = tk.StringVar(value="All Videos")
-        self._batch_filter_id: Optional[str] = None
-        self._batch_filter_lbl_var = tk.StringVar(value="")
-        self._summary_var = tk.StringVar(value="0 records")
-        self._warning_var = tk.StringVar(value="")
-        self._sort_col: str = "date"
-        self._sort_desc: bool = True
-        self._records_by_id: dict[str, HistoryRecord] = {}
-        self._displayed_records: list[HistoryRecord] = []
-        self._filter_buttons: dict[str, ttk.Button] = {}
+    def apply_theme(self, p: Optional[dict[str, str]] = None) -> None:
+        pal = p or get_theme_palette()
+        self.configure(bg=pal["bg_root"])
+        enable_dark_titlebar(self, caption_hex=pal["bg_header"])
+        self._view.apply_theme(pal)
 
-        # Batch History state
-        self._batch_search_var = tk.StringVar(value="")
-        self._batch_status_var = tk.StringVar(value="All Batches")
-        self._batch_summary_var = tk.StringVar(value="0 batches")
-        self._batch_sort_col: str = "start_time"
-        self._batch_sort_desc: bool = True
-        self._batches_by_id: dict[str, BatchRecord] = {}
-        self._displayed_batches: list[BatchRecord] = []
-        self._batch_filter_buttons: dict[str, ttk.Button] = {}
-
-        self._build_ui()
-        if initial_tab == "batches":
-            self._notebook.select(self._batch_tab)
-        self.refresh()
-
-    def apply_theme(self, palette: Optional[dict[str, str]] = None) -> None:
-        p = palette or get_theme_palette()
-        self.configure(bg=p["bg_root"])
-        enable_dark_titlebar(self, caption_hex=p["bg_header"])
-        if self._header_divider is not None:
-            self._header_divider.configure(bg=p["border"])
-
-    def _build_ui(self) -> None:
-        p = get_theme_palette()
-        hdr = ttk.Frame(self, style="Header.TFrame", padding=(16, 10, 16, 10))
-        hdr.pack(fill="x")
-        left_h = ttk.Frame(hdr, style="Header.TFrame")
-        left_h.pack(side="left")
-        ttk.Label(left_h, text="Processing & Batch History", style="HeaderTitle.TLabel").pack(anchor="w")
-        ttk.Label(
-            left_h,
-            text="Local SQLite audit log  •  Search, filter, inspect batch details, or export CSV reports",
-            style="HeaderSubtitle.TLabel",
-        ).pack(anchor="w", pady=(2, 0))
-        self._header_divider = tk.Frame(self, bg=p["border"], height=1)
-        self._header_divider.pack(fill="x")
-
-        outer = ttk.Frame(self, padding=12)
-        outer.pack(fill="both", expand=True)
-
-        self._notebook = ttk.Notebook(outer)
-        self._notebook.pack(fill="both", expand=True)
-
-        self._video_tab = ttk.Frame(self._notebook, padding=10)
-        self._batch_tab = ttk.Frame(self._notebook, padding=10)
-        self._notebook.add(self._video_tab, text="  Video History  ")
-        self._notebook.add(self._batch_tab, text="  Batch History  ")
-
-        self._build_video_tab(self._video_tab)
-        self._build_batch_tab(self._batch_tab)
-
-        self.bind("<Escape>", lambda _e: self.destroy())
-
-    # ------------------------------------------------------------------
-    # Tab 1: Individual Video History
-    # ------------------------------------------------------------------
-    def _build_video_tab(self, parent: ttk.Frame) -> None:
-        parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(3, weight=1)
-
-        top = ttk.Frame(parent)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        ttk.Label(top, text="Video Processing History", style="Title.TLabel").pack(side="left")
-        ttk.Label(top, textvariable=self._summary_var, style="Subtitle.TLabel").pack(side="left", padx=(12, 0), pady=(4, 0))
-
-        search_frm = ttk.Frame(top)
-        search_frm.pack(side="right")
-        ttk.Label(search_frm, text="Search:", style="TLabel").pack(side="left", padx=(0, 6))
-        ttk.Entry(search_frm, textvariable=self._search_var, width=30).pack(side="left", padx=(0, 6))
-        self._search_var.trace_add("write", lambda *_args: self.refresh())
-        ttk.Button(search_frm, text="Clear", command=lambda: self._search_var.set("")).pack(side="left", padx=(0, 6))
-        ttk.Button(search_frm, text="Refresh", command=self.refresh).pack(side="left")
-
-        flt_bar = ttk.Frame(parent, style="Panel.TFrame", padding=(8, 6))
-        flt_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        ttk.Label(flt_bar, text="Filter:", style="Panel.TLabel").pack(side="left", padx=(0, 8))
-        for name in FILTER_OPTIONS:
-            btn = ttk.Button(
-                flt_bar,
-                text=name,
-                style="Accent.TButton" if name == "All Videos" else "TButton",
-                command=lambda n=name: self._set_filter(n),
-            )
-            btn.pack(side="left", padx=(0, 5))
-            self._filter_buttons[name] = btn
-
-        # Active Batch ID filter strip (shown when navigated from Batch History -> View Individual Videos)
-        self._batch_filter_bar = ttk.Frame(parent, style="Panel.TFrame", padding=(8, 4))
-        self._batch_filter_bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        ttk.Label(self._batch_filter_bar, textvariable=self._batch_filter_lbl_var, style="Section.TLabel").pack(side="left")
-        ttk.Button(
-            self._batch_filter_bar,
-            text="Clear Batch Filter",
-            command=self._clear_batch_filter,
-        ).pack(side="right")
-        self._batch_filter_bar.grid_remove()
-
-        col_ids = tuple(c[0] for c in self.COLUMNS)
-        self._tree = ttk.Treeview(parent, columns=col_ids, show="headings", selectmode="browse")
-        for col_id, title, width, anchor in self.COLUMNS:
-            self._tree.heading(col_id, text=title, command=lambda c=col_id: self._sort_by(c))
-            self._tree.column(col_id, width=width, anchor=anchor, minwidth=55)
-
-        self._tree.grid(row=3, column=0, sticky="nsew")
-        vsb = ttk.Scrollbar(parent, orient="vertical", command=self._tree.yview)
-        vsb.grid(row=3, column=1, sticky="ns")
-        hsb = ttk.Scrollbar(parent, orient="horizontal", command=self._tree.xview)
-        hsb.grid(row=4, column=0, sticky="ew")
-        self._tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        self._tree.bind("<<TreeviewSelect>>", self._on_row_select)
-
-        self._warn_label = tk.Label(
-            parent,
-            textvariable=self._warning_var,
-            bg=BG_ROOT,
-            fg=WARNING,
-            font=("Segoe UI", 9, "bold"),
-            anchor="w",
-        )
-        self._warn_label.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 4))
-
-        actions = ttk.Frame(parent, style="Panel.TFrame", padding=(8, 8))
-        actions.grid(row=6, column=0, columnspan=2, sticky="ew")
-        ttk.Button(actions, text="Open Output Folder", command=self._open_output_folder).pack(side="left", padx=(0, 8))
-        ttk.Button(actions, text="Open Source Location", command=self._open_source_location).pack(side="left", padx=(0, 8))
-        ttk.Button(actions, text="Process Again", style="Accent.TButton", command=self._process_again).pack(side="left", padx=(0, 8))
-        ttk.Button(actions, text="Export History to CSV", command=self._export_csv).pack(side="right")
-
-    # ------------------------------------------------------------------
-    # Tab 2: Batch History
-    # ------------------------------------------------------------------
-    def _build_batch_tab(self, parent: ttk.Frame) -> None:
-        parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(2, weight=1)
-
-        top = ttk.Frame(parent)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        ttk.Label(top, text="Batch Processing History", style="Title.TLabel").pack(side="left")
-        ttk.Label(top, textvariable=self._batch_summary_var, style="Subtitle.TLabel").pack(side="left", padx=(12, 0), pady=(4, 0))
-
-        search_frm = ttk.Frame(top)
-        search_frm.pack(side="right")
-        ttk.Label(search_frm, text="Search:", style="TLabel").pack(side="left", padx=(0, 6))
-        ttk.Entry(search_frm, textvariable=self._batch_search_var, width=28).pack(side="left", padx=(0, 6))
-        self._batch_search_var.trace_add("write", lambda *_args: self._refresh_batches())
-        ttk.Button(search_frm, text="Clear", command=lambda: self._batch_search_var.set("")).pack(side="left", padx=(0, 6))
-        ttk.Button(search_frm, text="Refresh", command=self.refresh).pack(side="left")
-
-        bflt = ttk.Frame(parent, style="Panel.TFrame", padding=(8, 6))
-        bflt.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        ttk.Label(bflt, text="Status:", style="Panel.TLabel").pack(side="left", padx=(0, 8))
-        for name in BATCH_FILTER_OPTIONS:
-            btn = ttk.Button(
-                bflt,
-                text=name,
-                style="Accent.TButton" if name == "All Batches" else "TButton",
-                command=lambda n=name: self._set_batch_filter(n),
-            )
-            btn.pack(side="left", padx=(0, 5))
-            self._batch_filter_buttons[name] = btn
-
-        bcol_ids = tuple(c[0] for c in self.BATCH_COLUMNS)
-        self._batch_tree = ttk.Treeview(parent, columns=bcol_ids, show="headings", selectmode="browse")
-        for col_id, title, width, anchor in self.BATCH_COLUMNS:
-            self._batch_tree.heading(col_id, text=title, command=lambda c=col_id: self._sort_batches_by(c))
-            self._batch_tree.column(col_id, width=width, anchor=anchor, minwidth=60)
-
-        self._batch_tree.grid(row=2, column=0, sticky="nsew")
-        bvsb = ttk.Scrollbar(parent, orient="vertical", command=self._batch_tree.yview)
-        bvsb.grid(row=2, column=1, sticky="ns")
-        bhsb = ttk.Scrollbar(parent, orient="horizontal", command=self._batch_tree.xview)
-        bhsb.grid(row=3, column=0, sticky="ew")
-        self._batch_tree.configure(yscrollcommand=bvsb.set, xscrollcommand=bhsb.set)
-        self._batch_tree.bind("<Double-1>", lambda _e: self._view_batch_details())
-
-        bactions = ttk.Frame(parent, style="Panel.TFrame", padding=(8, 8))
-        bactions.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        ttk.Button(bactions, text="View Batch Details", style="Accent.TButton", command=self._view_batch_details).pack(side="left", padx=(0, 8))
-        ttk.Button(bactions, text="View Individual Videos", command=self._view_batch_videos).pack(side="left", padx=(0, 8))
-        ttk.Button(bactions, text="Open Output Folder", command=self._open_batch_output_folder).pack(side="left", padx=(0, 8))
-        ttk.Button(bactions, text="Export Batch History to CSV", command=self._export_batch_csv).pack(side="right")
-
-    # ------------------------------------------------------------------
-    # Video History logic
-    # ------------------------------------------------------------------
-    def _set_filter(self, name: str) -> None:
-        self._filter_var.set(name)
-        for fname, btn in self._filter_buttons.items():
-            btn.configure(style="Accent.TButton" if fname == name else "TButton")
-        self._refresh_videos()
-
-    def _clear_batch_filter(self) -> None:
-        self._batch_filter_id = None
-        self._batch_filter_bar.grid_remove()
-        self._refresh_videos()
-
-    def _sort_by(self, col_id: str) -> None:
-        if self._sort_col == col_id:
-            self._sort_desc = not self._sort_desc
-        else:
-            self._sort_col = col_id
-            self._sort_desc = col_id in ("date", "landscape", "portrait", "total", "duration")
-        self._refresh_videos()
-
-    def _sort_key(self, rec: HistoryRecord) -> object:
-        col = self._sort_col
-        bl, bp = rec.effective_best_counts
-        if col == "filename":
-            return rec.filename.lower()
-        if col == "date":
-            return (rec.display_date, rec.id)
-        if col == "mode":
-            return rec.display_modes.lower()
-        if col == "status":
-            return rec.status.lower()
-        if col == "landscape":
-            return bl
-        if col == "portrait":
-            return bp
-        if col == "total":
-            return rec.total_photos
-        if col == "duration":
-            return rec.processing_duration_sec
-        if col == "output":
-            return rec.output_folder.lower()
-        return rec.id
-
-    def refresh(self) -> None:
-        if not self.winfo_exists():
-            return
-        self._refresh_videos()
-        self._refresh_batches()
-
-    def _refresh_videos(self) -> None:
-        if not self.winfo_exists():
-            return
-        for col_id, title, _w, _a in self.COLUMNS:
-            suffix = (" ▼" if self._sort_desc else " ▲") if col_id == self._sort_col else ""
-            self._tree.heading(col_id, text=title + suffix)
-
-        all_count = len(self._history.list_records())
-        records = self._history.list_records(
-            status_filter=self._filter_var.get(),
-            search_query=self._search_var.get(),
-            batch_id=self._batch_filter_id,
-        )
-        records.sort(key=self._sort_key, reverse=self._sort_desc)
-        self._displayed_records = records
-        self._records_by_id = {str(r.id): r for r in records}
-
-        selected = self._tree.selection()
-        selected_id = selected[0] if selected else None
-
-        self._tree.delete(*self._tree.get_children())
-        for r in records:
-            run_tag = f" (Run #{r.run_number})" if r.run_number > 1 else ""
-            bl, bp = r.effective_best_counts
-            self._tree.insert(
-                "",
-                "end",
-                iid=str(r.id),
-                values=(
-                    f"{r.filename}{run_tag}",
-                    r.display_date,
-                    r.display_modes,
-                    r.status,
-                    f"{bl:,}",
-                    f"{bp:,}",
-                    f"{r.total_photos:,}",
-                    _fmt_hms(r.processing_duration_sec),
-                    r.output_folder,
-                ),
-            )
-
-        if selected_id and selected_id in self._records_by_id:
-            self._tree.selection_set(selected_id)
-        self._on_row_select()
-
-        best_tot = sum(r.total_best_photos for r in records)
-        grand_tot = sum(r.total_photos for r in records)
-        self._summary_var.set(
-            f"Showing {len(records):,} of {all_count:,} record(s)   •   "
-            f"Best Photos: {best_tot:,}   •   Grand Total (incl. Alt): {grand_tot:,}"
-        )
-
-    def _selected_record(self) -> Optional[HistoryRecord]:
-        sel = self._tree.selection()
-        if not sel:
-            return None
-        return self._records_by_id.get(sel[0])
-
-    def _on_row_select(self, _event=None) -> None:
-        rec = self._selected_record()
-        if rec is None:
-            self._warning_var.set("")
-            return
-        has_missing, missing_cnt, expected_cnt = rec.check_missing_exports()
-        if has_missing:
-            self._warning_var.set(
-                f"Warning: {missing_cnt} of {expected_cnt} exported photograph(s) for '{rec.filename}' "
-                f"are missing from disk."
-            )
-        elif rec.classification_uncertain:
-            self._warning_var.set(
-                f"Note: Classification uncertainty flagged for '{rec.filename}' (Batch: {rec.display_batch_id})."
-            )
-        elif rec.error_message:
-            self._warning_var.set(f"Note: {rec.error_message}")
-        else:
-            bl, bp = rec.effective_best_counts
-            al, ap = rec.effective_alt_counts
-            self._warning_var.set(
-                f"Batch: {rec.display_batch_id}  •  Best: {bl}L / {bp}P ({bl+bp})  •  "
-                f"Alternatives: {al}L / {ap}P ({al+ap})  •  Confidence: {rec.classification_confidence or 'Manual'}"
-            )
-
-    def _open_output_folder(self) -> None:
-        rec = self._selected_record()
-        if rec is None:
-            messagebox.showinfo("Open Output Folder", "Please select a history record first.", parent=self)
-            return
-        if not rec.output_folder:
-            messagebox.showinfo("Open Output Folder", "No output folder recorded for this entry.", parent=self)
-            return
-        p = Path(rec.output_folder)
-        if not p.exists():
-            messagebox.showwarning("Output Folder Missing", f"The output folder no longer exists:\n{p}", parent=self)
-            return
-        has_missing, missing_cnt, expected_cnt = rec.check_missing_exports()
-        if has_missing:
-            messagebox.showwarning(
-                "Missing Exported Photographs",
-                f"{missing_cnt} of {expected_cnt} previously exported photograph(s) are missing.\nOpening folder:\n{p}",
-                parent=self,
-            )
-        try:
-            os.startfile(str(p))
-        except Exception:
-            webbrowser.open(p.as_uri())
-
-    def _open_source_location(self) -> None:
-        rec = self._selected_record()
-        if rec is None:
-            messagebox.showinfo("Open Source Location", "Please select a history record first.", parent=self)
-            return
-        src = Path(rec.source_path)
-        if src.is_file():
-            try:
-                subprocess.Popen(["explorer", "/select,", str(src)])
-                return
-            except Exception:
-                pass
-        parent = src.parent
-        if parent.is_dir():
-            try:
-                os.startfile(str(parent))
-                return
-            except Exception:
-                webbrowser.open(parent.as_uri())
-                return
-        messagebox.showwarning(
-            "Source File Not Found",
-            f"The original source video or folder could not be found:\n{src}",
-            parent=self,
-        )
-
-    def _process_again(self) -> None:
-        rec = self._selected_record()
-        if rec is None:
-            messagebox.showinfo("Process Again", "Please select a history record first.", parent=self)
-            return
-        src = Path(rec.source_path)
-        if not src.is_file():
-            messagebox.showwarning(
-                "Source Video Missing",
-                f"Cannot reprocess because the original source video no longer exists:\n{src}",
-                parent=self,
-            )
-            return
-        self._on_process_again(src)
-        messagebox.showinfo(
-            "Queued for Reprocessing",
-            f"'{src.name}' has been added to the processing queue.\n"
-            f"Click 'Start Processing' in the main window to create a new processing run.",
-            parent=self,
-        )
-
-    def _export_csv(self) -> None:
-        if not self._displayed_records:
-            messagebox.showinfo("Export History", "There are no history records to export.", parent=self)
-            return
-        dest = filedialog.asksaveasfilename(
-            parent=self,
-            title="Export Processing History to CSV",
-            defaultextension=".csv",
-            initialfile="framepick_processing_history.csv",
-            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
-        )
-        if not dest:
-            return
-        try:
-            out = self._history.export_history_csv(dest, self._displayed_records)
-            messagebox.showinfo("Export Complete", f"Exported {len(self._displayed_records):,} record(s) to:\n{out}", parent=self)
-        except Exception as exc:
-            messagebox.showerror("Export Failed", f"Could not export CSV:\n{exc}", parent=self)
-
-    # ------------------------------------------------------------------
-    # Batch History logic
-    # ------------------------------------------------------------------
-    def _set_batch_filter(self, name: str) -> None:
-        self._batch_status_var.set(name)
-        for fname, btn in self._batch_filter_buttons.items():
-            btn.configure(style="Accent.TButton" if fname == name else "TButton")
-        self._refresh_batches()
-
-    def _sort_batches_by(self, col_id: str) -> None:
-        if self._batch_sort_col == col_id:
-            self._batch_sort_desc = not self._batch_sort_desc
-        else:
-            self._batch_sort_col = col_id
-            self._batch_sort_desc = col_id in ("date", "start_time", "active_dur", "paused_dur", "best_l", "best_p", "best_tot")
-        self._refresh_batches()
-
-    def _batch_sort_key(self, b: BatchRecord) -> object:
-        c = self._batch_sort_col
-        if c == "batch_id":
-            return b.batch_id.lower()
-        if c == "date":
-            return b.batch_date
-        if c == "start_time":
-            return b.started_at
-        if c == "end_time":
-            return b.finished_at or ""
-        if c == "active_dur":
-            return b.active_duration_sec
-        if c == "paused_dur":
-            return b.paused_duration_sec
-        if c == "videos":
-            return b.videos_completed
-        if c == "modes":
-            return b.display_modes.lower()
-        if c == "best_l":
-            return b.best_landscape_count
-        if c == "best_p":
-            return b.best_portrait_count
-        if c == "best_tot":
-            return b.total_best_photos
-        if c == "status":
-            return b.status.lower()
-        return b.started_at
-
-    def _refresh_batches(self) -> None:
-        if not self.winfo_exists():
-            return
-        for col_id, title, _w, _a in self.BATCH_COLUMNS:
-            suffix = (" ▼" if self._batch_sort_desc else " ▲") if col_id == self._batch_sort_col else ""
-            self._batch_tree.heading(col_id, text=title + suffix)
-
-        all_b = len(self._history.list_batch_records())
-        batches = self._history.list_batch_records(
-            status_filter=self._batch_status_var.get(),
-            search_query=self._batch_search_var.get(),
-        )
-        batches.sort(key=self._batch_sort_key, reverse=self._batch_sort_desc)
-        self._displayed_batches = batches
-        self._batches_by_id = {b.batch_id: b for b in batches}
-
-        self._batch_tree.delete(*self._batch_tree.get_children())
-        for b in batches:
-            self._batch_tree.insert(
-                "",
-                "end",
-                iid=b.batch_id,
-                values=(
-                    b.batch_id,
-                    b.batch_date,
-                    _fmt_time_short(b.started_at),
-                    _fmt_time_short(b.finished_at),
-                    _fmt_hms(b.active_duration_sec),
-                    _fmt_hms(b.paused_duration_sec),
-                    f"{b.videos_completed} / {b.total_videos_selected}",
-                    b.display_modes,
-                    f"{b.best_landscape_count:,}",
-                    f"{b.best_portrait_count:,}",
-                    f"{b.total_best_photos:,}",
-                    b.status,
-                ),
-            )
-
-        total_best = sum(b.total_best_photos for b in batches)
-        total_active = sum(b.active_duration_sec for b in batches)
-        self._batch_summary_var.set(
-            f"Showing {len(batches):,} of {all_b:,} batch(es)   •   "
-            f"Total Best Photos: {total_best:,}   •   Cumulative Active Time: {_fmt_hms(total_active)}"
-        )
-
-    def _selected_batch(self) -> Optional[BatchRecord]:
-        sel = self._batch_tree.selection()
-        if not sel:
-            return None
-        return self._batches_by_id.get(sel[0])
-
-    def _view_batch_details(self) -> None:
-        batch = self._selected_batch()
-        if batch is None:
-            messagebox.showinfo("Batch Details", "Please select a batch record first.", parent=self)
-            return
-        _BatchDetailsDialog(self, batch)
-
-    def _view_batch_videos(self) -> None:
-        batch = self._selected_batch()
-        if batch is None:
-            messagebox.showinfo("View Individual Videos", "Please select a batch record first.", parent=self)
-            return
-        self._batch_filter_id = batch.batch_id
-        self._batch_filter_lbl_var.set(f"Filtered to Batch: {batch.batch_id} ({batch.batch_date})")
-        self._batch_filter_bar.grid()
-        self._notebook.select(self._video_tab)
-        self._refresh_videos()
-
-    def _open_batch_output_folder(self) -> None:
-        batch = self._selected_batch()
-        if batch is None:
-            messagebox.showinfo("Open Output Folder", "Please select a batch record first.", parent=self)
-            return
-        p = Path(batch.output_folder) if batch.output_folder else None
-        if p is None or not p.exists():
-            messagebox.showwarning("Output Folder Missing", f"The output folder does not exist:\n{batch.output_folder}", parent=self)
-            return
-        try:
-            os.startfile(str(p))
-        except Exception:
-            webbrowser.open(p.as_uri())
-
-    def _export_batch_csv(self) -> None:
-        if not self._displayed_batches:
-            messagebox.showinfo("Export Batch History", "There are no batch records to export.", parent=self)
-            return
-        dest = filedialog.asksaveasfilename(
-            parent=self,
-            title="Export Batch History to CSV",
-            defaultextension=".csv",
-            initialfile="framepick_batch_history.csv",
-            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
-        )
-        if not dest:
-            return
-        try:
-            out = self._history.export_batch_history_csv(dest, self._displayed_batches)
-            messagebox.showinfo("Export Complete", f"Exported {len(self._displayed_batches):,} batch record(s) to:\n{out}", parent=self)
-        except Exception as exc:
-            messagebox.showerror("Export Failed", f"Could not export Batch CSV:\n{exc}", parent=self)
+    def destroy(self) -> None:
+        view = self.__dict__.get("_view")
+        if view is not None:
+            view.shutdown()
+        super().destroy()

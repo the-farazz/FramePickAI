@@ -80,6 +80,8 @@ logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[ProgressUpdate], None]
 VideoEventCallback = Callable[[str, Path, Optional[VideoExtractionResult]], None]
+# Optional downsampled live-preview callback: (rgb_uint8_small, video_name, frame_index) -> None
+PreviewCallback = Callable[[np.ndarray, str, int], None]
 
 
 def discover_videos(paths: list[str | Path]) -> list[Path]:
@@ -132,6 +134,7 @@ class FramePickPipeline:
         cancel_event: Optional[threading.Event] = None,
         progress_callback: Optional[ProgressCallback] = None,
         video_event_callback: Optional[VideoEventCallback] = None,
+        preview_callback: Optional[PreviewCallback] = None,
         sleep_manager: Optional[SleepPreventionManager] = None,
         drive_monitor: Optional[DriveMonitor] = None,
         drive_wait_controller: Optional[DriveWaitController] = None,
@@ -146,6 +149,8 @@ class FramePickPipeline:
         self.cancel_event = cancel_event
         self.progress_callback = progress_callback
         self.video_event_callback = video_event_callback
+        self.preview_callback = preview_callback
+        self._last_preview_mono = 0.0
         self.sleep_manager = sleep_manager or get_sleep_manager()
         self.drive_monitor = drive_monitor or DriveMonitor()
         self.drive_wait = drive_wait_controller or DriveWaitController(poll_interval_sec=5.0)
@@ -665,6 +670,25 @@ class FramePickPipeline:
                             vid_frac = 0.5
 
                         if analyzed_count == 1 or analyzed_count % 4 == 0:
+                            if self.preview_callback is not None:
+                                now_prev = time.monotonic()
+                                if (now_prev - self._last_preview_mono) >= 0.5:
+                                    self._last_preview_mono = now_prev
+                                    try:
+                                        ph, pw = bgr.shape[:2]
+                                        if pw > 640:
+                                            sc = 640.0 / float(pw)
+                                            small_bgr = cv2.resize(
+                                                bgr,
+                                                (640, max(1, int(round(ph * sc)))),
+                                                interpolation=cv2.INTER_AREA,
+                                            )
+                                        else:
+                                            small_bgr = bgr
+                                        small_rgb = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
+                                        self.preview_callback(small_rgb, vpath.name, f_idx)
+                                    except Exception:
+                                        pass
                             if eta_estimator is not None:
                                 overall_frac, eta, batch_fps = eta_estimator.compute_progress_and_eta(
                                     completed_and_failed_frames=prior_completed_and_failed_frames,
