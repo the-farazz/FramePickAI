@@ -100,6 +100,7 @@ Because 50 detailed chapters would be hard to read in a single file, the guide i
 - [AGENTS.md](../AGENTS.md) — Permanent rules for AI coding agents
 - [TECH_STACK.md](TECH_STACK.md) — Exact versions, models & AI vs custom code
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Diagrams, IPC & SQLite ER schema
+- [DEPLOYMENT_AND_WORKFLOW.md](DEPLOYMENT_AND_WORKFLOW.md) — Production vs. staging, deployment, backup & rollback guide
 - [PROJECT_STATUS.md](PROJECT_STATUS.md) — Live status & handover snapshot
 - [TESTING.md](TESTING.md) — Exact test commands & safety rules
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — Diagnostics & resolved bugs

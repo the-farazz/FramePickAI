@@ -162,6 +162,7 @@ See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for the live handover snaps
 | [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md) | 50-chapter beginner-friendly developer onboarding guide |
 | [docs/TECH_STACK.md](docs/TECH_STACK.md) | Verified inventory of languages, packages, models, APIs & AI vs custom code |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System architecture, Mermaid diagrams, IPC, threading & SQLite schema |
+| [docs/DEPLOYMENT_AND_WORKFLOW.md](docs/DEPLOYMENT_AND_WORKFLOW.md) | Production vs. staging, local deployment, backups, rollback vs. UI fallback & GitHub |
 | [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) | Current status, deployed features, backups & handover notes |
 | [docs/CHANGELOG.md](docs/CHANGELOG.md) | Chronological development & deployment history |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Approved priorities, deferred items & excluded scope |

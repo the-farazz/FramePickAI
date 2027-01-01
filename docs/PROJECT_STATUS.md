@@ -10,7 +10,7 @@
 `main` (tracking `origin/main` → **public** repo `https://github.com/the-farazz/FramePickAI.git`)
 
 ## Last Verified Implementation Commit
-*(PySide6 / Qt 6 Obsidian Studio production deployment `2026-12-31` — pending commit in current task; prior Tkinter UI commit `bbac287` preserved via `run_legacy.bat`.)*
+`59093a9` (`feat(ui-qt): deploy complete 6-screen PySide6 Obsidian Studio app with Tkinter fallback`, `2026-12-31`, pushed to `origin/main`; prior Tkinter UI commit `bbac287` preserved via `run_legacy.bat`).
 
 ## Current Development Phase
 **Production Deployed — PySide6 (Qt 6) Obsidian Studio Default (`run.bat`), Legacy Tkinter Fallback (`run_legacy.bat`).**
